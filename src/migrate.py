@@ -30,25 +30,21 @@ skip what is done and continue after errors. Its paths are relative to the archi
 they survive any mount layout. The inbox is not converted: sort files the mail, the next
 run converts it where it landed.
 """
-import argparse, csv, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import Counter, defaultdict
 from pathlib import Path
 import importlib.util
-_spec = importlib.util.spec_from_file_location("state", Path(__file__).resolve().parent / "state.py")
-state = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(state)
 
-TEXT = {"doc", "docx", "docm", "dot", "dotx", "rtf", "wpd", "wp", "wps", "wri", "lwp", "sxw", "sdw",
-        "pages", "txt"}
-CALC = {"xls", "xlsx", "xlsm", "xlt", "xltx", "wks", "wk1", "123", "sxc", "sdc", "numbers", "dbf"}
-IMPRESS = {"ppt", "pptx", "pptm", "pps", "ppsx", "pot", "potx", "sxi", "sdd", "key"}
-ODF = {"odt": "odt", "ods": "ods", "odp": "odp", "fodt": "odt", "fods": "ods", "fodp": "odp"}
-ODF_FOR = {**{e: "odt" for e in TEXT - {"txt"}}, **{e: "ods" for e in CALC - {"dbf"}},
-           **{e: "odp" for e in IMPRESS}}
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+state, archive, versions, report = _load("state"), _load("archive"), _load("versions"), _load("report")
+progress, progress_done = report.progress, report.progress_done
+
+ODF, ODF_FOR = versions.ODF, versions.ODF_FOR
 PDF_FILTER = {"odt": "writer_pdf_Export", "ods": "calc_pdf_Export", "odp": "impress_pdf_Export"}
-SKIP_DIRS = state.SYSTEM_DIRS
-LOG_NAME = state.LOG_NAME
-LOG_FIELDS = ["source", "action", "target", "status", "pdfa", "note", "time", "seconds"]
 VERA_BATCH = 50
 
 
@@ -60,10 +56,10 @@ def run(cmd, timeout=900, tail=1500, **kw):
 
 RESERVED = set()
 
-def free_target(src: Path, ext: str, suffix=""):
-    """letter.doc -> letter.odt; if taken: letter.doc.odt; if that is taken too: None.
+def free_target(candidates):
+    """First of the names (versions.copy_names) that is free, else None.
     Targets are reserved while planning so parallel jobs do not collide."""
-    for cand in (src.with_name(src.stem + suffix + "." + ext), src.with_name(src.name + suffix + "." + ext)):
+    for cand in candidates:
         key = str(cand).lower()
         if not cand.exists() and key not in RESERVED:
             RESERVED.add(key)
@@ -210,30 +206,23 @@ def finalize_pdfa(pdf: Path):
 
 
 # ----------------------------------------------------------------- Planning
-def walk(root: Path, skip=()):
-    """os.walk without our own/system folders and without skip (absolute paths, e.g. the inbox)."""
-    skip = {Path(s) for s in skip}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and Path(dirpath) / d not in skip)
-        yield dirpath, dirnames, filenames
-
-def plan(root: Path, images: set, done: set, generated: set, info=None, skip=()):
+def plan(root: Path, images: set, done: set, generated: set, info=None, inbox=None):
     """info (dict, optional) collects: already_pdfa (list), scan_pdfs (count).
-    skip: folders that are not converted (the inbox: sort files the mail first)."""
+    The inbox is not converted: sort files the mail first."""
     info = info if info is not None else {}
     info.setdefault("already_pdfa", []); info.setdefault("scan_pdfs", 0)
     jobs = []
-    for dirpath, dirnames, filenames in walk(root, skip):
-        for n in sorted(filenames):
-            p = Path(dirpath) / n
-            if str(p) in generated or n.startswith(("~$", ".~lock", "._")) or p.is_symlink():
+    for d, _, filenames in archive.walk(root, inbox):
+        for n in filenames:
+            p = d / n
+            if str(p) in generated or archive.is_temp(n) or p.is_symlink():
                 continue
-            ext = n.rsplit(".", 1)[-1].lower() if "." in n else ""
+            ext = archive.ext_of(n)
             if ext in ODF_FOR:
                 jobs.append(("office", p, ext))
             elif ext in ODF:
                 jobs.append(("odf", p, ext))
-            elif ext == "pdf" and not n.lower().endswith("_pdfa.pdf"):
+            elif ext == "pdf" and not versions.is_pdfa_copy(n):
                 if str(p) not in done:
                     try:
                         pages, no_text, pdfa = inspect_pdf(p)
@@ -250,8 +239,8 @@ def plan(root: Path, images: set, done: set, generated: set, info=None, skip=())
     for kind, p, ext in jobs:
         if str(p) in done:
             continue
-        odf_t = free_target(p, ODF_FOR[ext]) if kind == "office" else None
-        pdf_t = free_target(p, "pdf", "_pdfa" if kind == "pdf" else "")
+        odf_t = free_target(versions.copy_names(p, ODF_FOR[ext])) if kind == "office" else None
+        pdf_t = free_target(versions.pdf_copy_names(p))
         out.append((kind, p, ext, odf_t, pdf_t))
     return out
 
@@ -339,74 +328,18 @@ def process(job, lang, fix_scans=False, ocr_jobs=1, defer_validation=False):
 
 
 # ----------------------------------------------------------------- Output
-def progress(msg):
-    if sys.stderr.isatty():
-        sys.stderr.write("\r\033[K" + msg[:100]); sys.stderr.flush()
-
-def progress_done():
-    if sys.stderr.isatty():
-        sys.stderr.write("\r\033[K"); sys.stderr.flush()
-
-def console_table(title, rows, footer=()):
-    data = [r for r in rows if r is not None]
-    w = [max(len(str(r[i])) for r in data + [("", "")]) for i in range(2)]
-    w[0] = max(w[0], len(title))
-    line = lambda l, m, r: l + m.join("─" * (x + 2) for x in w) + r
-    out = [line("┌", "┬", "┐"), f"│ {title:<{w[0]}} │ {'':>{w[1]}} │", line("├", "┼", "┤")]
-    for r in rows:
-        out.append(line("├", "┼", "┤") if r is None else f"│ {r[0]:<{w[0]}} │ {str(r[1]):>{w[1]}} │")
-    out.append(line("└", "┴", "┘"))
-    print("\n".join(out + [f for f in footer if f]))
-
-def render_tree(root_name, notes):
-    """notes: {relpath: text} -> tree lines, folders with the number of files concerned."""
-    tree = {}
-    for rel, note in notes.items():
-        n = tree
-        parts = Path(rel).parts
-        for part in parts[:-1]:
-            n = n.setdefault(part + "/", {})
-        n[parts[-1]] = note
-    def count(n):
-        return sum(count(v) if isinstance(v, dict) else 1 for v in n.values())
-    out = [f"{root_name}/  —  {count(tree)} files"]
-    def walk(n, prefix):
-        keys = sorted(n, key=lambda k: (not k.endswith("/"), k.lower()))
-        for i, k in enumerate(keys):
-            branch, cont = ("└── ", "    ") if i == len(keys) - 1 else ("├── ", "│   ")
-            v = n[k]
-            if isinstance(v, dict):
-                c = count(v)
-                out.append(f"{prefix}{branch}{k}  —  {c} {'file' if c == 1 else 'files'}")
-                walk(v, prefix + cont)
-            else:
-                out.append(f"{prefix}{branch}{k}  {v}")
-    walk(tree, "")
-    return out
-
-def write_report(path, title, root, tree_lines, table, notes, sections=()):
-    if not path:
-        return
-    L = [f"# {title}: `{root}`", "", f"As of {time.strftime('%Y-%m-%d %H:%M')}", "",
-         "Legend: → will be/was created · ✓ done · ✗ error · ⊘ skipped. Summary at the end.", "",
-         "## Tree", "", "```text"] + tree_lines + ["```", "", "## Summary", "", "| | Count |", "|---|---:|"]
-    L += [f"| {r[0].strip()} | {r[1]} |" for r in table if r is not None]
-    L += [""] + [f"- {n}" for n in notes if n] + list(sections)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(L) + "\n", encoding="utf-8", errors="replace")
-
 # Image formats: TIFF is almost always a scan -> suggested; the rest are mostly photos -> only a hint.
 IMAGE_SCAN = ("tif", "tiff")
 IMAGE_MAYBE = ("jpg", "jpeg", "png", "bmp", "gif", "jp2", "webp")
 DEFAULT_LANG = "deu+eng"
 
-def count_images(root: Path, images: set, done: set, generated: set, skip=()):
+def count_images(root: Path, images: set, done: set, generated: set, inbox=None):
     """Images that are not planned yet (not in --images, not done)."""
     c = Counter()
-    for dirpath, dirnames, filenames in walk(root, skip):
+    for d, _, filenames in archive.walk(root, inbox):
         for n in filenames:
-            ext = n.rsplit(".", 1)[-1].lower() if "." in n else ""
-            p = str(Path(dirpath) / n)
+            ext = archive.ext_of(n)
+            p = str(d / n)
             if ext in IMAGE_SCAN + IMAGE_MAYBE and ext not in images and p not in done and p not in generated:
                 c[ext] += 1
     return c
@@ -439,20 +372,6 @@ PASSED = "veraPDF passed"
 PENDING = "veraPDF check pending"
 
 
-def fmt_dur(sec):
-    sec = int(round(sec))
-    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d} min"
-
-def check_log(log: Path):
-    """A log with other columns is not migrated (before production): stop."""
-    if not log.is_file():
-        return
-    with open(log, encoding="utf-8", newline="", errors="surrogateescape") as f:
-        head = next(csv.reader(f), [])
-    if head != LOG_FIELDS:
-        state.stop(f"{log}: columns of another ordnig version ({', '.join(head)}). Move it away; run starts a new one.")
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path)
@@ -463,9 +382,7 @@ def main():
                     help="rotate and deskew scans automatically (≈ 40 %% more OCR time)")
     ap.add_argument("-j", "--jobs", type=int, default=None, help="files in parallel (default: number of CPUs)")
     ap.add_argument("--inbox", type=Path, default=None,
-                    help="inbox folder; it holds .ordnig/ (default <root>/Inbox)")
-    ap.add_argument("--log", type=Path, default=None,
-                    help="log (default: <inbox>/.ordnig/run-log.csv)")
+                    help="inbox folder; it holds .ordnig/ with the log (default <root>/Inbox)")
     ap.add_argument("--report", type=Path, default=None, help="write a Markdown tree report")
     args = ap.parse_args()
     jobs_given = args.jobs
@@ -473,22 +390,13 @@ def main():
     args.jobs = args.jobs or cpus
     ocr_jobs = max(1, cpus // args.jobs)          # no oversubscription: files × OCR threads ≈ CPUs
     root = args.root.resolve()
-    if args.log is None:
-        args.log = state.state_dir(root, args.inbox) / LOG_NAME
-
-    done, generated = set(), set()
-    if args.log.exists():
-        check_log(args.log)
-        for r in csv.DictReader(open(args.log, encoding="utf-8")):
-            if r["target"]: generated.add(state.to_abs(r["target"], root))
-            if r["action"] == "pdfa" and r["status"] in ("ok", "warning", "skipped"):
-                done.add(state.to_abs(r["source"], root))
+    ostate = state.State(root, args.inbox)
+    inbox = ostate.inbox
+    done, generated = ostate.done_and_generated()
     images = {e.strip().lower().lstrip(".") for e in args.images.split(",") if e.strip()}
     progress("Planning …")
     info = {}
-    inbox = state.inbox_dir(root, args.inbox)
-    skip = [inbox] if inbox.is_dir() else []
-    jobs = plan(root, images, done, generated, info, skip)
+    jobs = plan(root, images, done, generated, info, inbox)
     progress_done()
 
     missing = [t for t in ("soffice", "ocrmypdf", "img2pdf") if not shutil.which(t)]
@@ -511,32 +419,26 @@ def main():
         table = [(f"  {KIND_LABEL[k]}", kinds[k]) for k in KIND_LABEL if kinds[k]]
         table = [("Planned", len(jobs))] + table + [None, ("Target taken (skipped)", blocked)] + already + \
                 [("Already done", len(done))]
-        found = count_images(root, images, done, generated, skip)
+        found = count_images(root, images, done, generated, inbox)
         if found:
             table.append(("Images not planned", sum(found.values())))
         cmd, hints = suggest(images, args.lang, jobs_given, found, len(jobs), info["scan_pdfs"], args.fix_scans)
         foot = [vera_note, f"Missing tools: {', '.join(missing)}" if missing else "",
-                f"Inbox left out: {inbox} (converted after filing)" if skip else f"No inbox at {inbox}: run --apply needs it for its state (create it or --inbox)"]
+                f"Inbox left out: {inbox} (converted after filing)" if inbox.is_dir() else f"No inbox at {inbox}: run --apply needs it for its state (create it or --inbox)"]
         advice = ([f"Suggestion: {cmd}", "            (same docker call, archive without :ro – take a snapshot first)"]
                   if cmd else []) + hints
-        write_report(args.report, "Conversion plan", root, render_tree(root.name, notes), table,
-                     foot + [f"Suggestion: `{cmd}`" if cmd else ""] + hints)
-        console_table("Conversion (preview)", table,
+        report.write_markdown(args.report, "Conversion plan", root, report.tree(root.name, notes), table,
+                              foot + [f"Suggestion: `{cmd}`" if cmd else ""] + hints)
+        report.console_table("Conversion (preview)", table,
                       foot + [f"Details: {args.report}" if args.report else ""] + [""] + advice)
         return
     if missing:
         sys.exit(f"Missing tools: {', '.join(missing)}")
 
     t_start = time.monotonic()
-    if args.log.parent == state.state_dir(root, args.inbox):
-        state.need_inbox(inbox)
-    state.open_state(args.log.parent, root)
-    new_log = not args.log.exists()
+    ostate.open()
     results = defaultdict(list)
-    with open(args.log, "a", newline="", encoding="utf-8") as lf:
-        w = csv.DictWriter(lf, fieldnames=LOG_FIELDS)
-        if new_log: w.writeheader()
-        put = lambda r: w.writerow({**r, **{k: state.to_rel(r[k], root) for k in state.LOG_PATHS}})
+    with ostate.run_log_writer() as put:
         with ProcessPoolExecutor(max_workers=args.jobs) as ex:
             futs = {ex.submit(process, j, args.lang, args.fix_scans, ocr_jobs, has_vera): j for j in jobs}
             for i, f in enumerate(as_completed(futs), 1):
@@ -548,7 +450,6 @@ def main():
                                  time=time.strftime("%Y-%m-%d %H:%M:%S"), seconds="")]
                 for r in rows:
                     put(r); results[r["source"]].append(r)
-                lf.flush()
                 progress(f"Converting {i}/{len(jobs)}: {j[1].name}")
 
         # veraPDF in batches: one JVM start per 50 files instead of one or two per file
@@ -567,7 +468,6 @@ def main():
                 r["seconds"] = f"{float(r['seconds'] or 0) + per_file:.1f}"
                 r["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 put(r)      # the newer row wins
-            lf.flush()
     progress_done()
     wall = time.monotonic() - t_start
 
@@ -595,17 +495,17 @@ def main():
     durations.sort(reverse=True)
     table = [("Files processed", len(results)), ("  ODF created", c["odf_ok"]), ("  PDF/A-2u", c["pdf_2u"]),
              ("  PDF/A-2b", c["pdf_2b"]), None, ("Errors / invalid", c["fail"]), ("Skipped", c["skip"])] + \
-            already + [("Already done (earlier)", len(done)), None, ("Run time", fmt_dur(wall))]
+            already + [("Already done (earlier)", len(done)), None, ("Run time", report.duration(wall))]
     if results:
         table.append(("  Ø per file (compute time)", f"{sum(d for d, _ in durations) / len(durations):.1f} s"))
-    foot = [vera_note, f"Log: {args.log}",
+    foot = [vera_note, f"Log: {ostate.run_log}",
             f"{args.jobs} files in parallel × {ocr_jobs} OCR thread(s)" + (" · --fix-scans" if args.fix_scans else "")]
     slow = ["", "### Slowest files", "", "| Seconds | File |", "|---:|---|"] + \
            [f"| {d:.1f} | `{p}` |" for d, p in durations[:15]] if durations else []
-    write_report(args.report, "Conversion", root, render_tree(root.name, notes), table, foot, slow)
-    console_table("Conversion", table, [foot[0], f"Details: {args.report}" if args.report else foot[1]])
-    if args.report:
-        shutil.copy2(args.log, args.report.with_name(args.report.stem + "_log.csv"))
+    report.write_markdown(args.report, "Conversion", root, report.tree(root.name, notes), table, foot, slow)
+    report.console_table("Conversion", table, [foot[0], f"Details: {args.report}" if args.report else foot[1]])
+    if args.report and ostate.run_log.exists():
+        shutil.copy2(ostate.run_log, args.report.with_name(args.report.stem + "_log.csv"))
     return state.ERROR if c["fail"] else state.OK
 
 if __name__ == "__main__":

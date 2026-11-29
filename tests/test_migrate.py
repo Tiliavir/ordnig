@@ -21,7 +21,7 @@ class Plan(unittest.TestCase):
     def test_inbox_is_skipped(self):
         (self.root / "home/Inbox").mkdir(parents=True)
         (self.root / "home/Inbox/post.doc").write_text("x")
-        jobs = migrate.plan(self.root, set(), set(), set(), skip=[self.root / "home/Inbox"])
+        jobs = migrate.plan(self.root, set(), set(), set(), inbox=self.root / "home/Inbox")
         self.assertFalse(any("Inbox" in str(j) for j in jobs))
         self.assertTrue(any("post.doc" in str(j) for j in migrate.plan(self.root, set(), set(), set())))
 
@@ -163,23 +163,6 @@ class Helpers(unittest.TestCase):
         self.assertEqual(cmd, "ordnig run --images tif --fix-scans")
         self.assertFalse(any("--fix-scans" in h for h in hints))
 
-    def test_log_of_another_version_stops(self):
-        log = Path(tempfile.mkdtemp()) / "run-log.csv"
-        log.write_text("source,action,target,status,pdfa,note,time\n/a.doc,pdfa,/a.pdf,ok,2u,x,2026-11-14\n")
-        with self.assertRaises(SystemExit) as e:
-            migrate.check_log(log)
-        self.assertEqual(e.exception.code, 2)
-
-    def test_duration(self):
-        self.assertEqual(migrate.fmt_dur(65), "1:05 min")
-        self.assertEqual(migrate.fmt_dur(3725), "1:02:05")
-
-
-class Tree(unittest.TestCase):
-    def test_render(self):
-        out = migrate.render_tree("archive", {"A/x.doc": "→ x.odt", "b.pdf": "→ b_pdfa.pdf"})
-        self.assertEqual(out, ["archive/  —  2 files", "├── A/  —  1 file", "│   └── x.doc  → x.odt",
-                               "└── b.pdf  → b_pdfa.pdf"])
 
 
 if __name__ == "__main__":

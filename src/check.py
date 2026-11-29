@@ -23,8 +23,13 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 import importlib.util
-_spec = importlib.util.spec_from_file_location("state", Path(__file__).resolve().parent / "state.py")
-state = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(state)
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+state, archive, report = _load("state"), _load("archive"), _load("report")
+hs, num, progress, progress_done = report.size, report.num, report.progress, report.progress_done
 
 # ---------------------------------------------------------------- Format rating
 # ok      = open/widespread, fit for archiving
@@ -213,112 +218,42 @@ def sha256(path, bufsize=1 << 20):
     return h.hexdigest()
 
 # ---------------------------------------------------------------- Rule copies
-def rule_copies(inbox):
-    """Contents that sort filed several times by a rule (copy): SHA-256 -> number of instances
-    {to, copies…}. Recognised by content, so renaming or moving changes nothing."""
-    log = inbox / state.STATE / "sort-log.csv" if inbox else None
-    if not log or not log.is_file():
-        return {}
-    counts = {}
-    with open(log, encoding="utf-8", newline="", errors="surrogateescape") as f:
-        for r in csv.DictReader(f):
-            if r.get("status") != "filed" or not r.get("copies") or not r.get("sha256"):
-                continue
-            n = 1 + sum(1 for k in r["copies"].split(" | ") if k)
-            counts[r["sha256"]] = max(counts.get(r["sha256"], 0), n)
-    return counts
-
-
 def intended(digest, group, copies):
-    """Intended if a rule filed this content at least that many times; one more instance makes
-    the group a finding again."""
+    """Intended if a rule filed this content at least that many times (copies: State.rule_copies);
+    one more instance makes the group a finding again."""
     return len(group) <= copies.get(digest, 0)
 
 
 # ---------------------------------------------------------------- Scan
-def in_skip(p: Path, skip):
-    return any(p == s or s in p.parents for s in skip)
-
-def scan(root: Path, args, skip=()):
-    """skip: absolute folders that are not checked (the inbox: mail not filed yet)."""
-    skip = {Path(s) for s in skip}
+def scan(root: Path, inbox=None):
+    """Files of the archive without the inbox (mail not filed yet), empty and unreadable folders,
+    names that differ only in case."""
     files, empty_dirs, dir_errors = [], [], []
     case_map = defaultdict(list)
-    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: dir_errors.append(str(e))):
-        dirnames[:] = [d for d in dirnames if d not in state.SYSTEM_DIRS
-                       and Path(dirpath) / d not in skip]
+    for d, dirnames, filenames in archive.walk(root, inbox, errors=dir_errors):
         if not dirnames and not filenames:
-            empty_dirs.append(os.path.relpath(dirpath, root))
+            empty_dirs.append(os.path.relpath(d, root))
         lower = Counter(n.lower() for n in filenames + dirnames)
         for n, c in lower.items():
             if c > 1:
-                case_map[os.path.relpath(dirpath, root)].append(n)
-        for n in filenames:
-            files.append(Path(dirpath) / n)
+                case_map[os.path.relpath(d, root)].append(n)
+        files += [d / n for n in filenames]
     return files, empty_dirs, dir_errors, case_map
 
 # ---------------------------------------------------------------- Output
-def hs(n):
-    for u in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024: return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
-        n /= 1024
-    return f"{n:.1f} PB"
-
-def num(n):
-    return f"{n:,}"
-
-def progress(msg):
-    """Progress only in a terminal, one line, overwritten."""
-    if sys.stderr.isatty():
-        sys.stderr.write("\r\033[K" + msg[:100]); sys.stderr.flush()
-
-def progress_done():
-    if sys.stderr.isatty():
-        sys.stderr.write("\r\033[K"); sys.stderr.flush()
-
-def console_table(title, rows, footer=()):
-    """rows: (label, value, value2) – None = separator."""
-    data = [r for r in rows if r is not None]
-    w = [max(len(str(r[i])) for r in data + [("", "", "")]) for i in range(3)]
-    w[0] = max(w[0], len(title))
-    line = lambda l, m, r: l + m.join("─" * (x + 2) for x in w) + r
-    out = [line("┌", "┬", "┐"), f"│ {title:<{w[0]}} │ {'':>{w[1]}} │ {'':>{w[2]}} │", line("├", "┼", "┤")]
-    for r in rows:
-        out.append(line("├", "┼", "┤") if r is None else f"│ {r[0]:<{w[0]}} │ {str(r[1]):>{w[1]}} │ {str(r[2]):>{w[2]}} │")
-    out.append(line("└", "┴", "┘"))
-    print("\n".join(out + list(footer)))
-
 RISK_MARK = {"watch": "🟡", "risk": "🔴", "unknown": "⚪", "?": "❓", "done": "☑"}
 
 def render_tree(root_name, rows, empty_dirs, case_map, dir_errors):
     """Tree of all files; folder lines with totals, file lines with all findings."""
-    tree = {}
-    def node(parts):
-        n = tree
-        for part in parts:
-            n = n.setdefault(part + "/", {})
-        return n
-    for d in empty_dirs:
-        if d != ".": node(Path(d).parts)
-    for r in rows:
-        parts = Path(r["path"]).parts
-        node(parts[:-1])[parts[-1]] = r
+    by_path = {r["path"]: r for r in rows}
 
-    def agg(n):
-        a = Counter()
-        for k, v in n.items():
-            if k.endswith("/") and isinstance(v, dict):
-                a.update(agg(v))
-            else:
-                a["files"] += 1; a["size"] += v["size"]
-                if v["risk"] == "risk": a["risk"] += 1
-                if v["issues"]: a["issues"] += 1
-        n["\0agg"] = a
-        return a
-    agg(tree)
-
-    def dir_note(n, rel):
-        a = n["\0agg"]
+    def dir_note(rel, below):
+        a = Counter(files=len(below))
+        for p in below:
+            v = by_path[p]
+            a["size"] += v["size"]
+            if v["risk"] == "risk": a["risk"] += 1
+            if v["issues"]: a["issues"] += 1
         bits = [f"{num(a['files'])} {'file' if a['files'] == 1 else 'files'}", hs(a["size"])] if a["files"] else ["empty"]
         if a["risk"]: bits.append(f"🔴 {num(a['risk'])}")
         if a["issues"]: bits.append(f"⚠ {num(a['issues'])}")
@@ -338,20 +273,7 @@ def render_tree(root_name, rows, empty_dirs, case_map, dir_errors):
         if r.get("info"): bits.append(f"ℹ {r['info']}")
         return " · ".join(b for b in bits if b)
 
-    out = [f"{root_name}/  —  {dir_note(tree, '.')}"]
-    def walk(n, prefix, rel):
-        keys = sorted((k for k in n if k != "\0agg"), key=lambda k: (not k.endswith("/"), k.lower()))
-        for i, k in enumerate(keys):
-            last = i == len(keys) - 1
-            branch, cont = ("└── ", "    ") if last else ("├── ", "│   ")
-            v = n[k]
-            if k.endswith("/") and isinstance(v, dict):
-                sub = os.path.join(rel, k[:-1]) if rel != "." else k[:-1]
-                out.append(f"{prefix}{branch}{k}  —  {dir_note(v, sub)}")
-                walk(v, prefix + cont, sub)
-            else:
-                out.append(f"{prefix}{branch}{k}  {file_note(v)}")
-    walk(tree, "", ".")
+    out = report.tree(root_name, {r["path"]: file_note(r) for r in rows}, dir_note, empty_dirs)
     for e in dir_errors:
         out.append(f"⚠ not readable: {e}")
     return out
@@ -387,21 +309,12 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     progress(f"Scanning {root} …")
-    inbox = state.inbox_dir(root, args.inbox)
-    inbox = inbox if inbox.is_dir() else None
-    skip = [inbox] if inbox and inbox != root else []
-    paths, empty_dirs, dir_errors, case_map = scan(root, args, skip)
+    ostate = state.State(root, args.inbox)
+    skip = archive.skipped(root, ostate.inbox)
+    paths, empty_dirs, dir_errors, case_map = scan(root, ostate.inbox)
     progress(f"{num(len(paths))} files, detecting types …")
     mimes = detect_mimes(paths)
-
-    # Originals already converted (from the log of migrate.py)
-    migrated = defaultdict(list)
-    log = state.state_dir(root, args.inbox) / state.LOG_NAME
-    if log.exists():
-        for r in csv.DictReader(open(log, encoding="utf-8", errors="surrogateescape")):
-            target = state.to_abs(r.get("target", ""), root)
-            if r.get("status") == "ok" and target and Path(target).exists():
-                migrated[os.path.relpath(state.to_abs(r["source"], root), root)].append(Path(target).name)
+    migrated = ostate.converted()            # originals with archival copies (from the log of run)
 
     rows, hashes = [], {}
     now = time.time()
@@ -410,7 +323,7 @@ def main():
             progress(f"Analysing {num(i)}/{num(len(paths))}")
         rel = str(p.relative_to(root))
         name = p.name
-        ext = name.rsplit(".", 1)[-1].lower() if "." in name.lstrip(".") else ""
+        ext = archive.ext_of(name)
         issues = check_name(rel, name, os.fsencode(name))
         try:
             st = p.lstat()
@@ -460,7 +373,7 @@ def main():
         for p, h in hashes.items(): groups[h].append(p)
         dup_groups = sorted((g for g in groups.values() if len(g) > 1),
                             key=lambda g: -g[0].stat().st_size * (len(g) - 1))
-        copies = rule_copies(inbox)
+        copies = ostate.rule_copies()
         copy_groups = [g for g in dup_groups if intended(hashes[g[0]], g, copies)]
         dup_groups = [g for g in dup_groups if not intended(hashes[g[0]], g, copies)]
         by_path = {r.get("_p"): r for r in rows}
@@ -491,7 +404,7 @@ def main():
         for line in open(args.verify, encoding="utf-8", errors="surrogateescape"):
             if "  " in line:
                 h, pth = line.rstrip("\n").split("  ", 1)
-                if not in_skip(root / pth, skip):  # a manifest may still contain the inbox
+                if not archive.inside(root / pth, skip):  # a manifest may still contain the inbox
                     old[pth] = h
         changed = [p for p, h in old.items() if p in cur and cur[p] and cur[p] != h]
         missing = [p for p in old if p not in cur]
@@ -598,7 +511,7 @@ def main():
     if vstat:
         t += [None, ("Changed since the last check", num(vstat["changed"]), ""), ("  missing", num(len(vstat["gone"])), ""),
               ("  moved", num(vstat["moved"]), ""), ("  new", num(vstat["new"]), "")]
-    console_table(args.title, t, [f"Details: {args.out / 'report.md'}"])
+    report.console_table(args.title, t, [f"Details: {args.out / 'report.md'}"])
     return code
 
 if __name__ == "__main__":

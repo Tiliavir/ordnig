@@ -37,11 +37,11 @@ def _load(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{name}.py")
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     return mod
-migrate, state = _load("migrate"), _load("state")
+state, archive, versions, report = _load("state"), _load("archive"), _load("versions"), _load("report")
+migrate = _load("migrate")             # LibreOffice for legacy office files
+progress, progress_done = report.progress, report.progress_done
 
 REVIEW = "_Review"        # default; [folders] review in rules.toml
-STATE = ".ordnig"
-SKIP_DIRS = state.SYSTEM_DIRS
 YEAR_DIR = re.compile(r"(19|20)\d\d")
 YEAR = "{year}"
 MIN_WORDS = 8            # fewer words: no usable text
@@ -52,16 +52,14 @@ DEFAULTS = {"k": 7, "share": 0.7, "similarity": 0.2}
 SHRINK_MIN = 20          # mount guard: from this many known documents per area …
 SHRINK_KEEP = 0.5        # … at least this share must still be there
 
-IMAGES = {"jpg", "jpeg", "png", "tif", "tiff", "bmp", "gif", "webp", "jp2", "pnm"}
+IMAGES = versions.IMAGES
 PLAIN = {"txt", "md", "csv", "tsv", "xml", "json"}
 HTML_EXT = {"html", "htm"}
-ODF_EXT = {"odt", "ods", "odp", "fodt", "fods", "fodp"}
+ODF_EXT = set(versions.ODF)
 OOXML = {"docx": ("word/document.xml",), "docm": ("word/document.xml",),
          "xlsx": ("xl/sharedStrings.xml",), "xlsm": ("xl/sharedStrings.xml",),
          "pptx": ("ppt/slides/",)}
-LEGACY = set(migrate.ODF_FOR) - set(OOXML)          # doc, xls, rtf, wpd … -> LibreOffice
-# Preferred source per document group: ordnig's archival copies have OCR text.
-PREFER = ["_pdfa.pdf", ".pdf", ".odt", ".ods", ".odp", ".docx", ".xlsx", ".pptx", ".eml", ".txt"]
+LEGACY = set(versions.ODF_FOR) - set(OOXML)         # doc, xls, rtf, wpd … -> LibreOffice
 
 
 class Unreadable(Exception):
@@ -247,7 +245,7 @@ def legacy_text(p: Path):
 
 def extract(p: Path, lang: str, ocr=True):
     """Text of a file. ocr=False when learning (too slow for the whole archive)."""
-    ext = p.suffix.lower().lstrip(".")
+    ext = archive.ext_of(p.name)
     if ext == "pdf":
         text = pdf_text(p)
         if words(text) < MIN_WORDS and ocr:
@@ -337,35 +335,17 @@ def label_of(rel_dir: str):
     """Folder relative to the archive -> class; year folders become {year}."""
     return "/".join(YEAR if YEAR_DIR.fullmatch(part) else part for part in rel_dir.split("/"))
 
-def group_key(name: str):
-    """x.doc, x.odt, x.pdf, x_pdfa.pdf, x.doc.odt -> 'x' (one document, several versions)."""
-    stem = name.lower()
-    known = migrate.ODF_FOR.keys() | ODF_EXT | IMAGES | {"pdf", "txt", "eml", "html", "htm"}
-    while "." in stem and stem.rsplit(".", 1)[1] in known:
-        stem = stem.rsplit(".", 1)[0]
-    return stem[:-5] if stem.endswith("_pdfa") else stem
-
-def preference(name: str):
-    n = name.lower()
-    for i, suffix in enumerate(PREFER):
-        if n.endswith(suffix):
-            return i
-    return len(PREFER)
-
 def walk_archive(root: Path, inbox: Path, ignore):
-    """{(folder, group): [paths]} of all documents usable as examples."""
-    ignore_abs = [root / x for x in ignore]
+    """{(folder, document): [file names of its versions]} of all documents usable as examples.
+    Leaves out hidden folders (. # @), the ignore folders and loose files at the top."""
     groups = defaultdict(list)
-    for dirpath, dirnames, filenames in os.walk(root):
-        d = Path(dirpath)
-        dirnames[:] = sorted(n for n in dirnames if n not in SKIP_DIRS and not n.startswith((".", "#", "@"))
-                             and d / n != inbox and d / n not in ignore_abs)
+    for d, _, filenames in archive.walk(root, inbox, ignore, hidden=False):
         if d == root:
             continue                                # loose files at the top: no class
         for n in filenames:
-            if n.startswith((".", "~$", "._")) or (d / n).is_symlink():
+            if n.startswith(".") or archive.is_temp(n) or (d / n).is_symlink():
                 continue
-            groups[(str(d.relative_to(root)), group_key(n))].append(n)
+            groups[(str(d.relative_to(root)), versions.document_of(n))].append(n)
     return groups
 
 class _Inline:
@@ -397,8 +377,8 @@ def learn(root: Path, inbox: Path, cfg, cache_path: Path, lang: str, jobs: int, 
     plan = []                                        # (folder, [(rel, sig)] in order of preference)
     for (rel_dir, _), names in sorted(groups.items()):
         # ordnig's PDF/A copy first (it has the OCR text), then the original
-        usable = sorted((n for n in names if preference(n) < len(PREFER) or Path(n).suffix.lower()[1:] in OOXML),
-                        key=lambda x: (preference(x), x))
+        usable = sorted((n for n in names if versions.preference(n) < len(versions.PREFER)
+                         or archive.ext_of(n) in OOXML), key=lambda x: (versions.preference(x), x))
         cands = []
         for n in usable:
             st = (root / rel_dir / n).stat()
@@ -427,8 +407,8 @@ def learn(root: Path, inbox: Path, cfg, cache_path: Path, lang: str, jobs: int, 
                     rel = str(Path(path).relative_to(root))
                     cache[rel] = [sigs[rel], text]
                 if i % 50 == 0:
-                    migrate.progress(f"Reading archive … {i}/{len(pending)}")
-        migrate.progress_done()
+                    progress(f"Reading archive … {i}/{len(pending)}")
+        progress_done()
     docs, new_cache = [], {}
     for rel_dir, cands in plan:
         for rel, sig in cands:
@@ -622,6 +602,61 @@ def move_safely(src: Path, dst: Path):
     src.unlink()
 
 
+# ----------------------------------------------------------------- Filing
+def file_all(results, root: Path, inbox: Path, review: str, apply: bool):
+    """Files the decided inbox files (results of decide with "file"): into the target and its
+    copies, or into the review folder. Content already in the target goes to review. Never
+    overwrites; moves only with apply. Sets to, copied_to, status (filed, review, error) and,
+    when filed, sha256 in each result; a failed copy is an error of its own, the original stays
+    filed. -> Counter(filed, review, error, copied)."""
+    for r in results:
+        if r["target"]:
+            dup = same_file_in(root / r["target"], r["file"])
+            if dup:
+                r.update(target=None, copies=[], reason=f"already filed: {dup.relative_to(root)}")
+    reserved, counts = set(), Counter()
+    for r in results:
+        f = r["file"]
+        r["copied_to"], copies = [], []
+        if r["target"]:
+            dst = free_name(root / r["target"], f.name, reserved)
+            r["to"] = str(dst.relative_to(root))
+            status = "filed"
+            for k in r["copies"]:
+                there = same_file_in(root / k, f)
+                if there:
+                    r["copied_to"].append(f"{there.relative_to(root)} {ALREADY}")
+                    continue
+                cdst = free_name(root / k, f.name, reserved)
+                copies.append(cdst)
+                r["copied_to"].append(str(cdst.relative_to(root)))
+        else:
+            dst = free_name(inbox / review, f.name, reserved)
+            r["to"] = f"{review}/{dst.name}"
+            status = "review"
+        if apply:
+            try:
+                dst.parent.mkdir(parents=r["target"] is None, exist_ok=True)   # only year folders are new
+                if status == "filed":
+                    r["sha256"] = sha256(f)  # check recognises rule copies by content, also after a rename
+                move_safely(f, dst)
+            except OSError as e:
+                status, r["reason"] = "error", f"{type(e).__name__}: {e}"
+            else:
+                for cdst in copies:          # the original is safe; a missing copy is an error of its own
+                    try:
+                        cdst.parent.mkdir(exist_ok=True)
+                        copy_safely(dst, cdst)
+                    except OSError as e:
+                        r["reason"] += f"copy missing ({cdst.relative_to(root)}): {type(e).__name__}: {e}; "
+                        counts["error"] += 1
+        r["status"] = status
+        counts[status] += 1
+        if status == "filed" and copies:
+            counts["copied"] += 1
+    return counts
+
+
 # ----------------------------------------------------------------- Flow
 def inbox_files(inbox: Path):
     return sorted(p for p in inbox.iterdir()
@@ -639,8 +674,8 @@ def evaluate(index, cfg, sample, today, rng):
         found = index.classify(tokens(docs[i]["text"]), k, exclude=i)
         preds.append((i, found))
         if n % 100 == 0:
-            migrate.progress(f"Evaluating … {n}/{len(ids)}")
-    migrate.progress_done()
+            progress(f"Evaluating … {n}/{len(ids)}")
+    progress_done()
     rows = []
     for share in (0.5, 0.6, 0.7, 0.8, 0.9):
         auto = [(i, f) for i, f in preds if f and f[1] >= share and f[2] >= cfg["thresholds"]["similarity"]]
@@ -668,26 +703,23 @@ def main():
                     help="many documents are gone on purpose (archive reorganised): learn anyway")
     args = ap.parse_args()
     root = args.root.resolve()
-    inbox = state.inbox_dir(root, args.inbox)
     if not root.is_dir():
         sys.exit(f"Archive missing: {root}")
     check_mounts(root)
-    state.need_inbox(inbox)
-    if not os.access(inbox, os.W_OK):
-        sys.exit(f"Inbox is read-only: {inbox} (it holds .ordnig/ with what was learned)")
+    ostate = state.State(root, args.inbox)
+    inbox = ostate.inbox
     missing = [t for t in ("gs", "tesseract", "soffice") if not shutil.which(t)]
     if missing:
         sys.exit(f"Missing tools: {', '.join(missing)}")
-    state.open_state(inbox / STATE, root)
-    cfg_path = inbox / STATE / "rules.toml"
+    ostate.open()                    # also in preview: it keeps what was learned (texts)
+    cfg_path = ostate.rules
     cfg = load_config(cfg_path, root)
     review = cfg["review"]
     today = date.today()
     t0 = time.monotonic()
 
-    migrate.progress("Reading archive …")
-    docs, n_groups = learn(root, inbox, cfg, inbox / STATE / "texts.json.gz", args.lang, args.jobs,
-                           args.archive_changed)
+    progress("Reading archive …")
+    docs, n_groups = learn(root, inbox, cfg, ostate.texts, args.lang, args.jobs, args.archive_changed)
     index = Index(docs) if docs else None
     labels = Counter(d["label"] for d in docs)
     learned = [("Examples from the archive", len(docs)), ("Folders (classes)", len(labels)),
@@ -708,78 +740,33 @@ def main():
                       ("  no year found", ynone)]
         sec = ["", "## Most frequent confusions", "", "| right | suggested | count |", "|---|---|---:|"]
         sec += [f"| {a} | {b} | {c} |" for (a, b), c in conf.most_common(20)]
-        notes = [cfg_note, f"Run time {migrate.fmt_dur(time.monotonic() - t0)}"]
+        notes = [cfg_note, f"Run time {report.duration(time.monotonic() - t0)}"]
         write_eval(args.report, root, table, notes, sec, labels)
-        migrate.console_table("Inbox: evaluation", table, notes + [f"Details: {args.report}" if args.report else ""])
+        report.console_table("Inbox: evaluation", table, notes + [f"Details: {args.report}" if args.report else ""])
         return state.OK
 
     if args.apply:
-        check_log(inbox / STATE / LOG_NAME)               # before the first move
+        ostate.check_sort_log()                               # before the first move
     files = inbox_files(inbox)
-    results, counts = [], Counter()
+    results = []
     for i, f in enumerate(files, 1):
-        migrate.progress(f"Sorting {i}/{len(files)}: {f.name}")
-        r = decide(f, root, cfg, index, args.lang, today)
-        r["file"] = f
-        if r["target"]:
-            folder = root / r["target"]
-            dup = same_file_in(folder, f)
-            if dup:
-                r.update(target=None, copies=[], reason=f"already filed: {dup.relative_to(root)}")
-        results.append(r)
-    migrate.progress_done()
-
-    reserved = set()
-    for r in results:
-        f = r["file"]
-        r["copied_to"], copies = [], []
-        if r["target"]:
-            dst = free_name(root / r["target"], f.name, reserved)
-            r["to"] = str(dst.relative_to(root))
-            status = "filed"
-            for k in r["copies"]:
-                there = same_file_in(root / k, f)
-                if there:
-                    r["copied_to"].append(f"{there.relative_to(root)} {ALREADY}")
-                    continue
-                cdst = free_name(root / k, f.name, reserved)
-                copies.append(cdst)
-                r["copied_to"].append(str(cdst.relative_to(root)))
-        else:
-            dst = free_name(inbox / review, f.name, reserved)
-            r["to"] = f"{review}/{dst.name}"
-            status = "review"
-        if args.apply:
-            try:
-                dst.parent.mkdir(parents=r["target"] is None, exist_ok=True)   # only year folders are new
-                if status == "filed":
-                    r["sha256"] = sha256(f)  # check recognises rule copies by content, also after a rename
-                move_safely(f, dst)
-            except OSError as e:
-                status, r["reason"] = "error", f"{type(e).__name__}: {e}"
-            else:
-                for cdst in copies:          # the original is safe; a missing copy is an error of its own
-                    try:
-                        cdst.parent.mkdir(exist_ok=True)
-                        copy_safely(dst, cdst)
-                    except OSError as e:
-                        r["reason"] += f"copy missing ({cdst.relative_to(root)}): {type(e).__name__}: {e}; "
-                        counts["error"] += 1
-        r["status"] = status
-        counts[status] += 1
-        if status == "filed" and copies:
-            counts["copied"] += 1
+        progress(f"Sorting {i}/{len(files)}: {f.name}")
+        results.append({**decide(f, root, cfg, index, args.lang, today), "file": f})
+    progress_done()
+    counts = file_all(results, root, inbox, review, args.apply)
 
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     if args.apply:
-        append_log(inbox / STATE / LOG_NAME, results, stamp)
+        ostate.append_sort([dict(time=stamp, file=r["file"].name, status=r["status"], to=r["to"],
+                             copies=r["copied_to"], source=r["source"], reason=r["reason"],
+                             sha256=r.get("sha256", "")) for r in results])
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         with open(args.report.with_suffix(".csv"), "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["file", "status", "to", "copies", "source", "reason", "suggestion", "time"])
             for r in results:
-                w.writerow([r["file"].name, r["status"], r["to"], " | ".join(r["copied_to"]),
+                w.writerow([r["file"].name, r["status"], r["to"], state.COPY_SEP.join(r["copied_to"]),
                             r["source"], r["reason"], r["suggestion"], stamp])
     verb = "filed" if args.apply else "would be filed"
     table = [("In the inbox", len(files)), (f"  {verb}", counts["filed"]),
@@ -787,7 +774,7 @@ def main():
             ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + learned
     notes = [cfg_note, "" if args.apply else "Preview – nothing moved. To file: ordnig sort --apply"]
     write_sort_report(args.report, root, inbox, results, table, notes, args.apply)
-    migrate.console_table("Inbox" + ("" if args.apply else " (preview)"), table,
+    report.console_table("Inbox" + ("" if args.apply else " (preview)"), table,
                           notes + [f"Details: {args.report}" if args.report else ""])
     if counts["error"]:
         return state.ERROR
@@ -796,32 +783,7 @@ def main():
         waiting += counts["review"]
     return state.REVIEW if waiting else state.OK
 
-LOG_NAME = "sort-log.csv"
-LOG_HEADER = ["time", "file", "status", "to", "copies", "source", "reason", "sha256"]
 ALREADY = "(already there)"
-
-def check_log(path: Path):
-    """A log with other columns is neither rewritten (no migrations before production) nor
-    appended to (the rows would not match the header): stop."""
-    if not path.is_file():
-        return
-    with open(path, newline="", encoding="utf-8", errors="surrogateescape") as fh:
-        head = next(csv.reader(fh), [])
-    if head != LOG_HEADER:
-        state.stop(f"{path}: columns of another ordnig version ({', '.join(head)}). "
-                   "Move it away; sort starts a new one.")
-
-def append_log(path: Path, results, stamp):
-    """Lasting log in the inbox: what was filed where (also to undo it)."""
-    path.parent.mkdir(exist_ok=True)
-    new = not path.exists()
-    with open(path, "a", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        if new:
-            w.writerow(LOG_HEADER)
-        for r in results:
-            w.writerow([stamp, r["file"].name, r["status"], r["to"], " | ".join(r["copied_to"]),
-                        r["source"], r["reason"], r.get("sha256", "")])
 
 def write_sort_report(path, root, inbox, results, table, notes, applied):
     if not path:
@@ -841,14 +803,14 @@ def write_sort_report(path, root, inbox, results, table, notes, applied):
             tree[f"{rel_inbox}/{key}"] = f"{mark} {r['reason']}" + \
                 (f"; suggestion: {r['suggestion']}" if r["suggestion"] else "")
     title = "Inbox sorted" if applied else "Inbox (preview)"
-    migrate.write_report(path, title, inbox, migrate.render_tree(root.name, tree), table, notes)
+    report.write_markdown(path, title, inbox, report.tree(root.name, tree), table, notes)
 
 def write_eval(path, root, table, notes, sections, labels):
     if not path:
         return
     sections = list(sections) + ["", "## Examples per folder", "", "| Folder | Examples |", "|---|---:|"] + \
         [f"| {l} | {c} |" for l, c in sorted(labels.items())]
-    migrate.write_report(path, "Inbox: evaluation", root, [f"{root.name}/  —  see the tables below"], table, notes, sections)
+    report.write_markdown(path, "Inbox: evaluation", root, [f"{root.name}/  —  see the tables below"], table, notes, sections)
 
 
 if __name__ == "__main__":
