@@ -12,14 +12,15 @@ sequenceDiagram
     E->>C: check before
     E->>M: plan (skips the inbox, generated and done files)
     Note over M: preview stops here: plan + suggested options
-    M->>M: lock .ordnig, take over old log
+    M->>M: open .ordnig (lock, format, log columns)
     loop one file per CPU
         M->>T: ODF, PDF/A-2 (OCR on pages without text)
         T-->>M: copy declared 2b
     end
     M->>V: validate in batches of 50
     V-->>M: 2u passed → declare 2u, else keep 2b
-    E->>C: check after, store checksums in .ordnig
+    E->>C: check after
+    Note over E: state.py stores the checksums in .ordnig (under the lock)
 ```
 
 1. Office file → ODF next to it.

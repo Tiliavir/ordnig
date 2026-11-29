@@ -53,6 +53,26 @@ versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 
 - Taking over state from `<archive>/.ordnig/` (up to 0.7) and lifting older logs; before
   production a state folder of another format is refused instead.
+- `migrate.py --log`: the conversion log is always `<inbox>/.ordnig/run-log.csv`, like all
+  other state ([ADR](docs/arc42/adr/ADR-20261117-state-folder.md)). `ordnig help` never listed it.
+
+### Fixed
+
+- `check` stores the checksum baseline like every other state: under the lock, and not
+  into a state folder of another format or of the German versions (a message says why;
+  the check itself stands). Before, it wrote it there, even while another run held the lock.
+- `check` refuses a conversion or filing log with the columns of another version (exit 2)
+  instead of reading it wrongly; `run` and `sort` already did.
+- `sort` learns a PDF and its PDF/A copy as one document also when the copy had to take
+  the second name (`x.pdf_pdfa.pdf`).
+
+### Internal
+
+- Deeper modules behind small interfaces, each tested there
+  ([building blocks](docs/arc42/05-building-blocks.md)): `state.py` owns every file in
+  `.ordnig`, `archive.py` is the one walk over the archive, `versions.py` names the copies
+  and finds their document, `report.py` draws tables and trees; filing in `sort` is one
+  function. The image copies all modules (`src/*.py`).
 
 ## [0.8.1] - 2026-11-22
 
