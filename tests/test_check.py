@@ -120,7 +120,7 @@ class Inbox(unittest.TestCase):
         return (self.out / "manifest.sha256").read_text()
 
     def test_scan_skips_inbox(self):
-        files, *_ = check.scan(self.root.resolve(), None, [(self.root / "home" / "Inbox").resolve()])
+        files, *_ = check.scan(self.root.resolve(), (self.root / "home" / "Inbox").resolve())
         self.assertEqual([p.name for p in files], ["a.txt"])
 
     def test_check_and_verify_ignore_inbox(self):
@@ -172,13 +172,6 @@ class Inbox(unittest.TestCase):
         self.log_rule_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
         self.assertEqual(self.check().returncode, 0)
         self.assertEqual(self.intended(), [])
-
-
-class Format(unittest.TestCase):
-    def test_sizes(self):
-        self.assertEqual(check.hs(0), "0 B")
-        self.assertEqual(check.hs(1536), "1.5 KB")
-        self.assertEqual(check.num(1234567), "1,234,567")
 
 
 if __name__ == "__main__":

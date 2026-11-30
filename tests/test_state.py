@@ -1,5 +1,5 @@
 """Unit tests for src/state.py: lock, format version, exit codes."""
-import importlib.util, json, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
@@ -158,6 +158,114 @@ class Location(unittest.TestCase):
             state.need_inbox(self.root / "Inbox")
         self.assertEqual(e.exception.code, state.SETUP)
         self.assertFalse((self.root / "Inbox").exists())
+
+
+class Logs(unittest.TestCase):
+    """State is the only module that knows the files in .ordnig: logs through its interface."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(); self.root = Path(self.dir.name).resolve() / "archive"
+        (self.root / "Inbox").mkdir(parents=True); (self.root / "docs").mkdir()
+        self.st = state.State(self.root)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def row(self, src, target, action="pdfa", status="ok"):
+        return dict(source=str(self.root / src), action=action, target=str(self.root / target) if target else "",
+                    status=status, pdfa="2u", note="", time="2026-11-29 10:00:00", seconds="1.0")
+
+    def test_run_log_relative_on_disk_absolute_for_the_run(self):
+        self.st.open()
+        (self.root / "docs/a.pdf").write_text("x")
+        with self.st.run_log_writer() as put:
+            put(self.row("docs/a.doc", "docs/a.odt", "odf"))
+            put(self.row("docs/a.doc", "docs/a.pdf"))
+            put(self.row("docs/a.doc", "docs/a.pdf"))                  # newer row for the same copy
+            put(self.row("docs/b.doc", "", status="error"))
+        text = self.st.run_log.read_text()
+        self.assertTrue(text.startswith(",".join(state.RUN_FIELDS) + "\n"))
+        self.assertNotIn(str(self.root), text)
+        self.assertEqual(self.st.run_rows()[0]["source"], str(self.root / "docs/a.doc"))
+        self.assertEqual(self.st.converted(), {"docs/a.doc": ["a.pdf"]})          # existing copies, once
+        done, generated = self.st.done_and_generated()
+        self.assertEqual(done, {str(self.root / "docs/a.doc")})
+        self.assertEqual(generated, {str(self.root / "docs/a.odt"), str(self.root / "docs/a.pdf")})
+
+    def test_readers_refuse_logs_of_another_version(self):
+        self.st.dir.mkdir()
+        self.st.run_log.write_text("source,action,target,status,pdfa,note,time\n/a.doc,pdfa,/a.pdf,ok,2u,x,t\n")
+        self.st.sort_log.write_text("time,file,status,to,copies,source,reason\n")
+        for read in (self.st.converted, self.st.done_and_generated, self.st.rule_copies, self.st.check_sort_log):
+            with self.assertRaises(SystemExit) as e:
+                read()
+            self.assertEqual(e.exception.code, state.SETUP, read.__name__)
+
+    def test_sort_log_and_rule_copies(self):
+        self.st.open()
+        self.st.check_sort_log()                                        # no log yet: fine
+        rows = [dict(time="t1", file="a.pdf", status="filed", to="Bank/a.pdf", copies=["Tax/a.pdf", "X/a.pdf"],
+                     source="rule", reason="", sha256="ab"),
+                dict(time="t1", file="b.pdf", status="review", to="_Review/b.pdf", copies=[], source="",
+                     reason="unsure", sha256="")]
+        self.st.append_sort(rows[:1]); self.st.append_sort(rows[1:])
+        lines = self.st.sort_log.read_text().splitlines()
+        self.assertEqual((lines[0], len(lines)), (",".join(state.SORT_FIELDS), 3))
+        self.assertIn("Tax/a.pdf | X/a.pdf", lines[1])
+        self.assertEqual(self.st.rule_copies(), {"ab": 3})
+
+    def test_nothing_there_yet(self):
+        self.assertEqual((self.st.run_rows(), self.st.converted(), self.st.rule_copies()), ([], {}, {}))
+        self.assertFalse(self.st.dir.exists())                          # readers create nothing
+
+
+class Baseline(unittest.TestCase):
+    """The checksum baseline is stored like all state: under the lock, format checked."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(); d = Path(self.dir.name).resolve()
+        self.root, self.manifest = d / "archive", d / "manifest.sha256"
+        (self.root / "Inbox").mkdir(parents=True)
+        self.manifest.write_text("0" * 64 + "  docs/a.txt\n")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SRC / "state.py"), *args], capture_output=True, text=True)
+
+    def test_stored_with_format_and_lock(self):
+        r = self.cli("store-baseline", str(self.root), str(self.manifest))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        folder = self.root / "Inbox/.ordnig"
+        self.assertEqual((folder / "manifest.sha256").read_text(), self.manifest.read_text())
+        self.assertTrue((folder / "version.json").exists() and (folder / "lock").exists())
+        self.assertEqual(self.cli("baseline", str(self.root)).stdout.strip(), str(folder / "manifest.sha256"))
+
+    def test_refused_for_old_state_missing_inbox_and_lock(self):
+        folder = self.root / "Inbox/.ordnig"; folder.mkdir()
+        (folder / "regeln.toml").write_text("")
+        self.assertEqual(self.cli("store-baseline", str(self.root), str(self.manifest)).returncode, state.SETUP)
+        self.assertFalse((folder / "manifest.sha256").exists())
+        r = self.cli("store-baseline", str(self.root), str(self.manifest), "--inbox", str(self.root / "Post"))
+        self.assertEqual(r.returncode, state.SETUP)
+        self.assertFalse((self.root / "Post").exists())
+        (folder / "regeln.toml").unlink()
+        holder = subprocess.Popen([sys.executable, "-I", "-c", HOLD, str(SRC / "state.py"), str(folder)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            self.assertEqual(self.cli("store-baseline", str(self.root), str(self.manifest)).returncode, state.LOCKED)
+        finally:
+            holder.stdin.close(); holder.wait(10); holder.stdout.close()
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write anywhere")
+    def test_read_only_inbox(self):
+        (self.root / "Inbox").chmod(0o555)
+        try:
+            r = self.cli("store-baseline", str(self.root), str(self.manifest))
+        finally:
+            (self.root / "Inbox").chmod(0o755)
+        self.assertEqual(r.returncode, state.SETUP)
+        self.assertIn("read-only", r.stderr)
 
 
 if __name__ == "__main__":

@@ -43,8 +43,6 @@ class Text(unittest.TestCase):
     def test_labels_and_groups(self):
         self.assertEqual(sort.label_of("home/20_Finanzen/1_DKB/2024"), "home/20_Finanzen/1_DKB/{year}")
         self.assertEqual(sort.label_of("60_Familie/Maren/Lebenslauf - 2014"), "60_Familie/Maren/Lebenslauf - 2014")
-        for n in ("x.doc", "x.odt", "x.pdf", "x_pdfa.pdf", "X.doc.odt"):
-            self.assertEqual(sort.group_key(n), "x")
 
 
 class Config(Tmp):
@@ -223,29 +221,56 @@ class Move(Tmp):
         with self.assertRaises(FileExistsError):
             sort.move_safely(self.put("in/b.txt"), self.root / "out/a.txt")
 
-    def test_log_appends_with_header_once(self):
-        log = self.root / ".ordnig/sort-log.csv"
-        r = {"file": Path("a.pdf"), "status": "filed", "to": "Bank/2026/a.pdf",
-             "copied_to": ["Steuer/2026/a.pdf"], "source": "rule DKB", "reason": "", "sha256": "ab12"}
-        sort.append_log(log, [r], "2026-11-17 08:00:00")
-        sort.append_log(log, [r], "2026-11-18 08:00:00")
-        lines = log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines[0], ",".join(sort.LOG_HEADER))
-        self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[1].endswith(",ab12"))
-
-    def test_log_of_an_older_version_stops(self):
-        log = self.root / ".ordnig/sort-log.csv"; log.parent.mkdir()
-        log.write_text("time,file,status,to,copies,source,reason\n", encoding="utf-8")
-        with self.assertRaises(SystemExit) as e:
-            sort.check_log(log)
-        self.assertEqual(e.exception.code, 2)
-        sort.check_log(self.root / ".ordnig/missing.csv")                 # no log yet: fine
-
     def test_duplicate_detected_by_content(self):
         self.put("out/x.pdf", "same"); src = self.put("in/y.pdf", "same")
         self.assertEqual(sort.same_file_in(self.root / "out", src).name, "x.pdf")
         self.assertIsNone(sort.same_file_in(self.root / "missing", src))
+
+
+class Filing(Tmp):
+    """file_all: the data-safety rules of filing, tested without the command around them."""
+    def setUp(self):
+        super().setUp()
+        for d in ("Bank/2026", "Tax"): (self.root / d).mkdir(parents=True)
+        self.inbox = self.root / "Inbox"; self.inbox.mkdir()
+
+    def decided(self, name, target=None, copies=(), text=None, reason=""):
+        return {"file": self.put(f"Inbox/{name}", text or name), "target": target, "copies": list(copies),
+                "source": "rule x" if target else "", "reason": reason, "suggestion": ""}
+
+    def test_preview_plans_without_moving(self):
+        rs = [self.decided("a.pdf", "Bank/2026", ["Tax"]), self.decided("b.pdf", reason="unsure")]
+        self.put("Bank/2026/a.pdf", "older letter")                    # same name, other content
+        counts = sort.file_all(rs, self.root, self.inbox, "_Review", apply=False)
+        self.assertEqual(dict(counts), {"filed": 1, "copied": 1, "review": 1})
+        self.assertEqual((rs[0]["to"], rs[0]["copied_to"], rs[1]["to"]), ("Bank/2026/a_2.pdf", ["Tax/a.pdf"], "_Review/b.pdf"))
+        self.assertTrue((self.inbox / "a.pdf").exists() and not (self.inbox / "_Review").exists())
+
+    def test_apply_moves_copies_and_hashes(self):
+        rs = [self.decided("a.pdf", "Bank/2026", ["Tax"]), self.decided("b.pdf", reason="unsure")]
+        counts = sort.file_all(rs, self.root, self.inbox, "_Review", apply=True)
+        self.assertEqual(counts["error"], 0)
+        self.assertEqual([(self.root / p).read_text() for p in ("Bank/2026/a.pdf", "Tax/a.pdf", "Inbox/_Review/b.pdf")],
+                         ["a.pdf", "a.pdf", "b.pdf"])
+        self.assertEqual(rs[0]["sha256"], sort.sha256(self.root / "Bank/2026/a.pdf"))
+        self.assertNotIn("sha256", rs[1])
+        self.assertFalse((self.inbox / "a.pdf").exists())
+
+    def test_content_already_filed_goes_to_review(self):
+        self.put("Bank/2026/old-name.pdf", "same")
+        rs = [self.decided("a.pdf", "Bank/2026", text="same")]
+        sort.file_all(rs, self.root, self.inbox, "_Review", apply=True)
+        self.assertEqual((rs[0]["status"], rs[0]["reason"]), ("review", "already filed: Bank/2026/old-name.pdf"))
+
+    def test_copy_already_there_and_failed_copy(self):
+        self.put("Tax/a.pdf", "a.pdf")                                  # the copy exists already
+        (self.root / "Blocked").write_text("a file, not a folder")
+        rs = [self.decided("a.pdf", "Bank/2026", ["Tax", "Blocked/2026"])]
+        counts = sort.file_all(rs, self.root, self.inbox, "_Review", apply=True)
+        self.assertEqual(rs[0]["copied_to"][0], "Tax/a.pdf (already there)")
+        self.assertEqual((rs[0]["status"], counts["error"]), ("filed", 1))   # original filed, copy is the error
+        self.assertIn("copy missing (Blocked/2026/a.pdf)", rs[0]["reason"])
+        self.assertEqual((self.root / "Bank/2026/a.pdf").read_text(), "a.pdf")
 
 
 if __name__ == "__main__":

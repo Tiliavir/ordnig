@@ -68,23 +68,16 @@ check() {   # $1 = label, $2 = console title, rest = extra args
 }
 
 # Checksum baseline for verify: state, so it lives with the archive (and its backup), not on
-# the host. Each check also leaves its own copy in its report folder.
+# the host. state.py stores it like every other state: under the lock, format checked. Each
+# check also leaves its own copy in its report folder.
 baseline() {
-  local dir
-  dir=$("${PY[@]}" "$LIB/state.py" dir "$SRC" "${INBOX[@]}") || exit 2
-  BASELINE=$dir/manifest.sha256
+  BASELINE=$("${PY[@]}" "$LIB/state.py" baseline "$SRC" "${INBOX[@]}") || exit 2
 }
 
-store_manifest() {
+store_manifest() {   # a baseline that cannot be stored is reported, the check itself stands
   [[ -f $LAST_CHECK/manifest.sha256 ]] || return 0
-  local inbox; inbox=$(dirname "$(dirname "$BASELINE")")
-  if [[ ! -d $inbox ]]; then
-    echo "Checksums not stored: inbox $inbox missing – create it or pass --inbox" >&2
-  elif mkdir -p "$(dirname "$BASELINE")" 2>/dev/null && cp "$LAST_CHECK/manifest.sha256" "$BASELINE.tmp" 2>/dev/null; then
-    mv "$BASELINE.tmp" "$BASELINE"
-  else
-    echo "Checksums not stored: $(dirname "$BASELINE") not writable (archive :ro?)" >&2
-  fi
+  "${PY[@]}" "$LIB/state.py" store-baseline "$SRC" "${INBOX[@]}" "$LAST_CHECK/manifest.sha256" \
+    || echo "Checksums not stored (see above)." >&2
 }
 
 cmd=${1:-preview}; [[ $# -gt 0 ]] && shift

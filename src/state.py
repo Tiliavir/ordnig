@@ -13,28 +13,26 @@ Exit codes (for cron, systemd and scripts):
 There is one .ordnig folder for everything that stays between runs: in the inbox
 (<archive>/Inbox or --inbox), because the container runs on different machines and in
 different versions. It holds a lock and its format version (version.json).
+
+This module is the only one that knows the files in it: callers use a State and ask it for
+facts (converted originals, rule copies, the checksum baseline …), never for file names or
+log columns. Writers call State.open() first: inbox present and writable, lock, format.
 """
-import fcntl, json, os, re, socket, sys, time
+import contextlib, csv, fcntl, json, os, re, shutil, socket, sys, time
 from pathlib import Path
 
 OK, ERROR, SETUP, LOCKED, REVIEW = 0, 1, 2, 3, 4
 
 INBOX, STATE = "Inbox", ".ordnig"
-# Folders that never belong to the archive: our own data, recycle bins, snapshots and indexes of
-# NAS (Synology, QNAP, NetApp/NFS) and operating systems. Snapshots would count everything twice.
-SYSTEM_DIRS = frozenset({
-    STATE, ".git",
-    "@eaDir", "#recycle", "#snapshot",                      # Synology
-    "@Recycle", "@Recently-Snapshot", ".@__thumb",          # QNAP
-    ".snapshot", ".snapshots",                              # NetApp, NFS, Btrfs/snapper
-    "$RECYCLE.BIN", "System Volume Information",            # Windows
-    ".Trashes", ".Spotlight-V100", ".fseventsd", ".TemporaryItems",  # macOS
-    "lost+found", "OneNote_RecycleBin",
-})
 FORMAT = 2               # layout of the .ordnig folders; +1 on every incompatible change
 MIGRATIONS = {}          # {old version: function(folder, archive)} lifts a folder by one version
-LOG_NAME = "run-log.csv"
-LOG_PATHS = ("source", "target")
+# The files of the state folder (see docs/arc42/08-concepts.md)
+RULES, TEXTS, BASELINE = "rules.toml", "texts.json.gz", "manifest.sha256"
+RUN_LOG, SORT_LOG = "run-log.csv", "sort-log.csv"
+RUN_FIELDS = ["source", "action", "target", "status", "pdfa", "note", "time", "seconds"]
+RUN_PATHS = ("source", "target")          # stored relative to the archive
+SORT_FIELDS = ["time", "file", "status", "to", "copies", "source", "reason", "sha256"]
+COPY_SEP = " | "                          # between the copies of one filed document
 # Files of the German versions (up to 0.9): not migrated before production, so refused.
 OLD_NAMES = ("regeln.toml", "protokoll.csv", "texte.json.gz", "migration_log.csv")
 
@@ -171,15 +169,148 @@ def write_format(vfile: Path, fmt: int):
     tmp.replace(vfile)
 
 
+class State:
+    """The .ordnig folder of one archive. Readers may use it without open(); writers open it."""
+
+    def __init__(self, root: Path, inbox=None):
+        self.root = Path(root).resolve()
+        self.inbox = inbox_dir(self.root, inbox)
+        self.dir = self.inbox / STATE
+        self.rules, self.texts, self.baseline = self.dir / RULES, self.dir / TEXTS, self.dir / BASELINE
+        self.run_log, self.sort_log = self.dir / RUN_LOG, self.dir / SORT_LOG
+
+    def open(self):
+        """For writers: the inbox must exist and be writable; then lock and check the format.
+        Stops with 2 (setup) or 3 (locked)."""
+        need_inbox(self.inbox)
+        if not os.access(self.inbox, os.W_OK):
+            stop(f"Inbox is read-only: {self.inbox} (it holds {STATE}/; archive mounted :ro?)")
+        try:
+            open_state(self.dir, self.root)
+        except OSError as e:
+            stop(f"{self.dir} not writable: {e.strerror or e}")
+        return self
+
+    # ------------------------------------------------------------ conversion log (run)
+    def run_rows(self):
+        """Rows of the conversion log, oldest first, paths absolute for this run."""
+        rows = _read_csv(self.run_log, RUN_FIELDS)
+        for r in rows:
+            for k in RUN_PATHS:
+                r[k] = to_abs(r[k], self.root)
+        return rows
+
+    def converted(self):
+        """{original relative to the archive: [names of its copies that exist]} for check."""
+        out = {}
+        for r in self.run_rows():
+            if r["status"] == "ok" and r["target"] and Path(r["target"]).exists():
+                names = out.setdefault(os.path.relpath(r["source"], self.root), [])
+                if Path(r["target"]).name not in names:
+                    names.append(Path(r["target"]).name)
+        return out
+
+    def done_and_generated(self):
+        """(originals whose PDF/A step is finished, files ordnig created) as absolute path texts."""
+        done, generated = set(), set()
+        for r in self.run_rows():
+            if r["target"]:
+                generated.add(r["target"])
+            if r["action"] == "pdfa" and r["status"] in ("ok", "warning", "skipped"):
+                done.add(r["source"])
+        return done, generated
+
+    @contextlib.contextmanager
+    def run_log_writer(self):
+        """put(row) appends one row (absolute paths are stored relative to the archive). Needs open()."""
+        _check_header(self.run_log, RUN_FIELDS)
+        new = not self.run_log.exists()
+        with open(self.run_log, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=RUN_FIELDS)
+            if new:
+                w.writeheader()
+
+            def put(row):
+                w.writerow({**row, **{k: to_rel(row[k], self.root) for k in RUN_PATHS}})
+                f.flush()
+            yield put
+
+    # ------------------------------------------------------------ filing log (sort)
+    def check_sort_log(self):
+        """Before the first move: a log of another version stops the run."""
+        _check_header(self.sort_log, SORT_FIELDS)
+
+    def append_sort(self, rows):
+        """rows: dicts with SORT_FIELDS (copies as a list). Needs open()."""
+        _check_header(self.sort_log, SORT_FIELDS)
+        new = not self.sort_log.exists()
+        with open(self.sort_log, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=SORT_FIELDS)
+            if new:
+                w.writeheader()
+            for r in rows:
+                w.writerow({**r, "copies": COPY_SEP.join(r["copies"])})
+
+    def rule_copies(self):
+        """Contents that sort filed several times by a rule: SHA-256 -> number of instances
+        {to, copies…}. Recognised by content, so renaming or moving changes nothing."""
+        counts = {}
+        for r in _read_csv(self.sort_log, SORT_FIELDS):
+            if r["status"] != "filed" or not r["copies"] or not r["sha256"]:
+                continue
+            n = 1 + sum(1 for k in r["copies"].split(COPY_SEP) if k)
+            counts[r["sha256"]] = max(counts.get(r["sha256"], 0), n)
+        return counts
+
+    # ------------------------------------------------------------ checksum baseline (verify)
+    def store_baseline(self, manifest: Path):
+        """Replaces the baseline with this manifest, atomically and under the lock."""
+        self.open()
+        tmp = self.baseline.with_suffix(".tmp")
+        try:
+            shutil.copyfile(manifest, tmp)
+            tmp.replace(self.baseline)
+        except OSError as e:
+            stop(f"Checksums not stored in {self.dir}: {e.strerror or e}")
+
+
+def _check_header(path: Path, fields):
+    """A log with other columns is neither read nor appended to (no migrations before production)."""
+    if not path.is_file():
+        return
+    with open(path, newline="", encoding="utf-8", errors="surrogateescape") as f:
+        head = next(csv.reader(f), [])
+    if head != fields:
+        stop(f"{path}: columns of another ordnig version ({', '.join(head)}). "
+             "Move it away; ordnig starts a new one.")
+
+
+def _read_csv(path: Path, fields):
+    if not path.is_file():
+        return []
+    _check_header(path, fields)
+    with open(path, newline="", encoding="utf-8", errors="surrogateescape") as f:
+        return list(csv.DictReader(f))
+
+
 def main_cli():
-    """For the entry script: `state.py dir <archive> [--inbox PATH]` prints the .ordnig folder."""
+    """For the entry script:
+      state.py baseline <archive> [--inbox PATH]                   prints the baseline path
+      state.py store-baseline <archive> [--inbox PATH] <manifest>  stores it under the lock"""
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["dir"])
+    ap.add_argument("cmd", choices=["baseline", "store-baseline"])
     ap.add_argument("root", type=Path)
+    ap.add_argument("manifest", type=Path, nargs="?")
     ap.add_argument("--inbox", type=Path, default=None)
     a = ap.parse_args()
-    print(state_dir(a.root.resolve(), a.inbox))
+    st = State(a.root, a.inbox)
+    if a.cmd == "baseline":
+        print(st.baseline)
+    elif a.manifest is None:
+        ap.error("store-baseline needs the manifest")
+    else:
+        st.store_baseline(a.manifest)
 
 
 def stop(msg, code=SETUP):
