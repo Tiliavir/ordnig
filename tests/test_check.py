@@ -132,12 +132,12 @@ class Inbox(unittest.TestCase):
         r = self.check("--verify", str(old))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # inbox entries of an older manifest are not "missing"
 
-    def test_rule_copies_are_intended_duplicates(self):
+    def test_sort_copies_are_intended_duplicates(self):
         (self.root / "steuer").mkdir()
         for rel in ("docs/rechnung.pdf", "steuer/rechnung.pdf"):
             (self.root / rel).write_text("same")
         (self.root / "docs" / "zufall.txt").write_text("a")            # same as docs/a.txt: not intended
-        self.log_rule_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
+        self.log_sort_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
         self.assertEqual(self.check().returncode, 0)
         dups = (self.out / "duplicates.csv").read_text().splitlines()
         self.assertIn("docs/rechnung.pdf,yes", "\n".join(dups))
@@ -146,22 +146,22 @@ class Inbox(unittest.TestCase):
         self.assertIn("1 groups, ", report.split("### Duplicates")[1].split("###")[0])
         self.assertIn("`docs/rechnung.pdf` = `steuer/rechnung.pdf`", report.split("### Intended duplicates")[1])
 
-    def log_rule_copy(self, to, copy, content):
+    def log_sort_copy(self, to, copy, content):
         import hashlib
         state = self.root / "home" / "Inbox" / ".ordnig"; state.mkdir(exist_ok=True)
         (state / "sort-log.csv").write_text(
             "time,file,status,to,copies,source,reason,sha256\n"
-            f"2026-11-24,x.pdf,filed,{to},{copy},rule x,,{hashlib.sha256(content.encode()).hexdigest()}\n",
+            f"2026-11-24,x.pdf,filed,{to},{copy},model 0.90: x,,{hashlib.sha256(content.encode()).hexdigest()}\n",
             encoding="utf-8")
 
     def intended(self):
         return [l for l in (self.out / "duplicates.csv").read_text().splitlines() if l.endswith(",yes")]
 
-    def test_rule_copy_stays_intended_after_rename(self):
+    def test_sort_copy_stays_intended_after_rename(self):
         (self.root / "steuer").mkdir()
         (self.root / "docs" / "umbenannt.pdf").write_text("same")      # filed as docs/rechnung.pdf, then renamed
         (self.root / "steuer" / "rechnung.pdf").write_text("same")
-        self.log_rule_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
+        self.log_sort_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
         self.assertEqual(self.check().returncode, 0)
         self.assertEqual(len(self.intended()), 2)
 
@@ -169,7 +169,7 @@ class Inbox(unittest.TestCase):
         (self.root / "steuer").mkdir()
         for rel in ("docs/rechnung.pdf", "steuer/rechnung.pdf", "docs/nochmal.pdf"):
             (self.root / rel).write_text("same")
-        self.log_rule_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
+        self.log_sort_copy("docs/rechnung.pdf", "steuer/rechnung.pdf", "same")
         self.assertEqual(self.check().returncode, 0)
         self.assertEqual(self.intended(), [])
 

@@ -21,10 +21,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: Lint
         run: |
-          python3 -m py_compile src/*.py
+          python3 -m py_compile src/*.py tests/*.py
           shellcheck src/ordnig tests/smoke.sh
       - name: Unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y --no-install-recommends python3-yaml
+          python3 -m unittest discover -s tests -v
 
   smoke:
     name: Smoke test ${{ matrix.arch }}

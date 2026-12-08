@@ -16,7 +16,7 @@ Output (in the --out folder, default ./archive_report):
   report.md          summary with findings
   files.csv          one row per file (path, size, date, type, risk, findings)
   manifest.sha256    checksums (sha256sum compatible) for later fixity checks
-  duplicates.csv     groups of identical files (intended = rule copies of sort)
+  duplicates.csv     groups of identical files (intended = copies sort made)
 """
 import argparse, csv, re, hashlib, os, shutil, subprocess, sys, time, unicodedata, zipfile
 from collections import Counter, defaultdict
@@ -217,9 +217,9 @@ def sha256(path, bufsize=1 << 20):
             h.update(chunk)
     return h.hexdigest()
 
-# ---------------------------------------------------------------- Rule copies
+# ---------------------------------------------------------------- Sort copies
 def intended(digest, group, copies):
-    """Intended if a rule filed this content at least that many times (copies: State.rule_copies);
+    """Intended if sort filed this content at least that many times (copies: State.sort_copies);
     one more instance makes the group a finding again."""
     return len(group) <= copies.get(digest, 0)
 
@@ -373,13 +373,13 @@ def main():
         for p, h in hashes.items(): groups[h].append(p)
         dup_groups = sorted((g for g in groups.values() if len(g) > 1),
                             key=lambda g: -g[0].stat().st_size * (len(g) - 1))
-        copies = ostate.rule_copies()
+        copies = ostate.sort_copies()
         copy_groups = [g for g in dup_groups if intended(hashes[g[0]], g, copies)]
         dup_groups = [g for g in dup_groups if not intended(hashes[g[0]], g, copies)]
         by_path = {r.get("_p"): r for r in rows}
         for g in copy_groups:
             for p in g:
-                by_path[p]["copy"] = "rule copy: " + ", ".join(str(q.relative_to(root)) for q in g if q != p)
+                by_path[p]["copy"] = "sort copy: " + ", ".join(str(q.relative_to(root)) for q in g if q != p)
         for gi, g in enumerate(dup_groups, 1):
             for p in g:
                 others = [str(q.relative_to(root)) for q in g if q != p]
@@ -449,7 +449,7 @@ def main():
     # Report: tree, then summary
     L = [f"# Archive check: `{root}`", "",
          f"As of {datetime.now():%Y-%m-%d %H:%M} · {num(len(rows))} files · {hs(total)} · run time {time.time()-t0:.0f}s", "",
-         "Legend: 🔴 convert · ☑ converted · 🟡 watch · ⚪ unknown format · ⚠ finding · ⧉ duplicate · ⎘ intended rule copy · ℹ note. "
+         "Legend: 🔴 convert · ☑ converted · 🟡 watch · ⚪ unknown format · ⚠ finding · ⧉ duplicate · ⎘ intended sort copy · ℹ note. "
          "Folder lines: totals including subfolders. Summary at the end.", ""]
     if not shutil.which("file"):
         L += ["> Note: `file` not found – extension-vs-content check skipped.", ""]
@@ -482,7 +482,7 @@ def main():
               "Marked ⧉ in the tree; all groups in `duplicates.csv`."]
     if copy_groups:
         L += ["", "### Intended duplicates", "", f"{num(len(copy_groups))} groups that `sort` filed several times "
-              "by a rule (`copy`). Marked ⎘ in the tree, in `duplicates.csv` with `intended = yes`.", ""]
+              "as copies (`copy_when` in `folders.yaml`). Marked ⎘ in the tree, in `duplicates.csv` with `intended = yes`.", ""]
         L += ["- " + " = ".join(f"`{q}`" for q in sorted(str(q.relative_to(root)) for q in g)) for g in copy_groups[:200]]
         if len(copy_groups) > 200: L.append(f"- … {num(len(copy_groups) - 200)} more")
     if years:
@@ -506,7 +506,7 @@ def main():
     if len(issue_cnt) > 5: t.append((f"  … {len(issue_cnt) - 5} more kinds", "", ""))
     t.append(None)
     if not args.no_hash: t.append(("Duplicate groups", num(len(dup_groups)), hs(waste) + " redundant" if waste else ""))
-    if copy_groups: t.append(("  intended (rule copies)", num(len(copy_groups)), ""))
+    if copy_groups: t.append(("  intended (sort copies)", num(len(copy_groups)), ""))
     t += [(k, num(v), "") for k, v in extra if v]
     if vstat:
         t += [None, ("Changed since the last check", num(vstat["changed"]), ""), ("  missing", num(len(vstat["gone"])), ""),

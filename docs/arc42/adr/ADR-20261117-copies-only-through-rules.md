@@ -17,3 +17,9 @@ Status: Accepted (2026-11-24, proposed 2026-11-17)
 2. Copies a rule made are wanted; reporting them as duplicates is noise that hides real
    ones. The hash survives renaming and moving by the owner, which path matching does
    not, and an extra identical file still stays a finding.
+
+## Point 1 superseded (2026-12-08)
+
+Copies come from `copy_when` in `folders.yaml`: the owner states the condition, the model
+decides per document ([ADR](ADR-20261208-sort-asks-a-local-llm.md)). Point 2 (recognised by
+content) stays.

@@ -4,12 +4,10 @@
 | --- | --- |
 | No data loss | Copies next to the original, never in place; moves only after a SHA-256 check; `preview` is the default. |
 | Long-lasting formats | ODF for office files, PDF/A-2u with OCR text layer for everything readable as a page. |
-| Honest results | veraPDF decides between 2u and 2b; `sort` files only above thresholds, else the review folder with a reason. |
-| Filing without a taxonomy | The archive's folders are the classes; rules for what similarity cannot know. |
-| Adaptable | Every installation-specific choice is configuration: mounts, inbox, review folder, `rules.toml`, languages, thresholds. |
+| Honest results | veraPDF decides between 2u and 2b; `sort` files only what the model answers within `folders.yaml` and above `--confidence`, else the review folder with a reason. |
+| Filing by meaning, privately | The owner describes the folders in words; a local language model picks one per document ([ADR](adr/ADR-20261208-sort-asks-a-local-llm.md)). |
+| Adaptable | Every installation-specific choice is configuration: mounts, inbox, review folder, `folders.yaml`, languages, model and its URL, confidence. |
 | Unattended runs | State on the NAS, lock, format version, mount guard, exit codes. |
-| Low maintenance | Stdlib Python, distribution packages, one image, CI smoke test on both architectures. |
+| Low maintenance | Stdlib Python (+ PyYAML), distribution packages, one image, Ollama as the model runtime, CI smoke test on both architectures. |
 
-Order of decisions for incoming documents: **rules → similarity → review folder**.
-
-An LLM fallback is out of scope for now ([#15](https://github.com/Tiliavir/ordnig/issues/15)).
+Order of decisions for incoming documents: **read text → model picks a folder from `folders.yaml` → checked and above the confidence? → file, else review folder**.

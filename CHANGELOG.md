@@ -4,6 +4,35 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
+## [0.10.0] - 2026-12-08
+
+### Changed
+
+- **Breaking: `sort` asks a local language model** instead of the similarity search
+  (k nearest neighbours) ([ADR](docs/arc42/adr/ADR-20261208-sort-asks-a-local-llm.md), closes
+  [#15](https://github.com/Tiliavir/ordnig/issues/15)):
+  - The folders are described in `<inbox>/.ordnig/folders.yaml` ([example](docs/folders.example.yaml)):
+    `path`, `description`, `year`, `copy_when`, and `review` for the review folder. It is
+    required; `rules.toml` is no longer read and stops the run until it is moved away.
+  - The model (Ollama, default `qwen3:4b`) reads the file name and the first 1500 characters and
+    answers in a fixed JSON schema: folder, copies, confidence, reason. ordnig checks the answer
+    against `folders.yaml`; below `--confidence` (default 0.7), with a broken answer, an error
+    or a timeout the file goes to the review folder, the model's suggestion in the report.
+  - Copies come from `copy_when` (the model decides), no longer from rules. Rules
+    (`[[rule]]`), `[thresholds]`, `ignore`, `[year]` are gone; year patterns are `year` per folder.
+  - New options `--ollama-url` (`ORDNIG_OLLAMA_URL`, default `http://ollama:11434`), `--model`
+    (`ORDNIG_MODEL`), `--confidence`, `--chars`, `--timeout`, `--num-ctx`. Gone: `-j` and
+    `--archive-changed` for `sort`.
+  - Ollama not reachable or the model not pulled: exit 2 before the first file. An empty
+    inbox does not start the model.
+  - `--eval` asks the model about filed documents (default 300) and shows accuracy per
+    confidence and seconds per document.
+  - No more reading of the whole archive: `texts.json.gz` and the check that stopped when
+    many learned documents were gone are removed (the empty-mount check stays). An old
+    `texts.json.gz` can be deleted.
+- [`compose.yaml`](compose.yaml): ordnig with Ollama; pulls the model on first use.
+- The image adds `python3-yaml`.
+
 ## [0.9.0] - 2026-12-06
 
 ### Changed

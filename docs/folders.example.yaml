@@ -1,0 +1,26 @@
+# <inbox>/.ordnig/folders.yaml – required for `ordnig sort`. Paths are relative to the archive root.
+# The model picks one of these folders for each document; it sees only what is written here
+# (path and description), so describe what a folder holds in the words the letters use.
+# Unknown keys, broken patterns and missing folders stop the run (all errors listed).
+
+# Folder in the inbox for files sort does not file (default _Review).
+review: _Review
+
+folders:
+  # {year} as the last folder: the year comes from the newest date in the document.
+  - path: 20_Finanzen/Bank/{year}
+    description: Kontoauszüge, Depotauszüge und Dividendenabrechnungen der Beispielbank
+
+  - path: 20_Finanzen/Versicherung/Hausrat
+    description: Hausratversicherung – Police, Beitragsrechnungen, Schadensmeldungen
+
+  # year: group 1 is the year, where it is not the date of the letter.
+  # copy_when: documents matching this get a copy here, in addition to their folder.
+  #            Copies use the newest date in the document as {year}, not the year pattern.
+  - path: 20_Finanzen/0_Steuer/{year}
+    description: Steuerbescheide und Steuererklärungen
+    year: '(?:Veranlagungszeitraum|Kalenderjahr|Steuerjahr)\s*:?\s*(\d{4})'
+    copy_when: Jahresrechnungen und Jahresabrechnungen von Versicherungen, Dividendenabrechnungen, Lohnsteuerbescheinigungen
+
+  - path: 41_Arbeit/Arbeitgeber/Lohnabrechnung
+    description: monatliche Lohn- und Gehaltsabrechnungen

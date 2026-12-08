@@ -40,24 +40,25 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    L["learn: archive folders → classes\n(cached texts, year folders → {year})"] --> F
-    F[each file in the inbox] --> RD[read text: PDF, OCR, office, mail, HTML]
-    RD --> R{rule matches?}
-    R -- yes --> Y
-    R -- no --> K{"7 nearest neighbours:\n≥ 70 % vote and similarity ≥ 0.2?"}
-    K -- yes --> Y{"year found for {year}?"}
-    K -- no --> P[review folder + reason]
+    C["folders.yaml; Ollama reachable, model there and loaded\n(else exit 2)"] --> F
+    F[each file in the inbox, one after the other] --> RD[read text: PDF, OCR, office, mail, HTML]
+    RD --> M{"model: folder + copies + confidence\n(file name, first 1500 characters)"}
+    M -- "error, timeout, folder not listed" --> P[review folder + reason]
+    M -- "confidence < 0.7" --> P
+    M -- ok --> Y{"year found for {year}?"}
     Y -- no --> P
     Y -- yes --> D{same content already there?}
     D -- yes --> P
-    D -- no --> MV["move (SHA-256 checked)\n+ copies from the rule"]
+    D -- no --> MV["move (SHA-256 checked)\n+ copies (copy_when)"]
 ```
 
-- Preview by default; `--apply` moves. `--eval` sorts a sample of the archive
-  as if it were new and shows coverage, accuracy and year accuracy per threshold.
+- Preview by default (the model's suggestions in the report); `--apply` moves. `--eval` asks
+  the model about a sample of filed documents and shows coverage and accuracy per confidence,
+  year accuracy and seconds per document.
+- An empty inbox does not load the model.
 - Move across file systems: copy, fsync, compare SHA-256, then delete. Never
   overwrite; a name collision gets `_2`.
-- Copies (`copy`, e.g. into a tax year folder) only after the original is filed, with the same
+- Copies (`copy_when`, e.g. into a tax year folder) only after the original is filed, with the same
   check; a failed copy is an error, the filed original stays.
 - Every `--apply` appends to `.ordnig/sort-log.csv`.
 
@@ -79,7 +80,7 @@ sequenceDiagram
     participant T as timer on the PC
     participant O as ordnig sort --apply
     T->>O: start (storage mounted?)
-    O->>O: mount guard, lock, format version
+    O->>O: mount guard, lock, format version, Ollama
     O-->>T: exit 0 · 1 · 2 · 3 · 4
     Note over T: 1/2 → look at the report, 4 → look at the review folder
 ```

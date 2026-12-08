@@ -16,8 +16,7 @@ never searched for. Writers stop (exit 2) when the inbox is missing
 
 | File | Written by | Content |
 | --- | --- | --- |
-| `rules.toml` | owner | rules, thresholds, ignored folders, year patterns, review folder |
-| `texts.json.gz` | `sort` (also in preview) | cached texts of the archive by size and mtime |
+| `folders.yaml` | owner | folders `sort` may file into: description, year pattern, copy condition; review folder |
 | `sort-log.csv` | `sort --apply` | every filed file (with SHA-256), copy and review decision |
 | `run-log.csv` | `run` | every conversion; newest row per file wins |
 | `manifest.sha256` | `run`, first `check` | checksum baseline for `verify` (`sha256sum` format) |
@@ -40,34 +39,37 @@ mount point ([ADR](adr/ADR-20261117-state-folder.md)).
 | ---: | --- |
 | 0 | done |
 | 1 | errors in single files (`sort`, `run`), changed or missing files (`verify`), crash |
-| 2 | wrong call or setup: not mounted, inbox missing, read-only, tools missing, bad `rules.toml`, state of another format |
+| 2 | wrong call or setup: not mounted, inbox missing, read-only, tools missing, bad `folders.yaml`, Ollama not reachable or model missing, state of another format |
 | 3 | another run holds the lock |
 | 4 | `sort` done, but files wait in the review folder |
 
 <a id="mount-guard"></a>
 ## Mount guard
 
-`sort` stops (exit 2) when the archive or a top-level mount point is empty, or
-when the archive or a mount point holds less than half of the documents the last
-run knew (from at least 20). Otherwise the cache would drop everything learned from
-an unmounted share. `--archive-changed` accepts a real reorganisation.
+`sort` stops (exit 2) when the archive or a top-level mount point is empty: an unmounted
+share looks like that. Every folder in `folders.yaml` must exist, too.
 
 ## Classification (`sort`)
 
-- Classes = folders of the archive; year folders become `{year}`. Ignored:
-  `ignore` folders, system folders (recycle bins, snapshots, NAS indexes), the inbox.
-- One example per document: ordnig's PDF/A copy first (it has OCR text), else
-  the original. Scans count only after `run` added their text.
-- Rules: first match wins; `any` (one of), `all` (all), `none` (none);
-  regular expressions on file name and text.
-- Similarity: TF-IDF, cosine, k = 7 nearest neighbours vote. Thresholds in
-  `[thresholds]`.
-- Year: newest date in the text up to today, or a `year` pattern per folder or rule.
+- Classes = the folders in `folders.yaml` ([example](../folders.example.yaml)), `{year}` as
+  the last folder for year folders. The model sees only path and `description`.
+- Model: Ollama `/api/chat`, temperature 0, answer forced into a JSON schema whose `folder`
+  and `copies` are enums of the listed folders; `reason` comes first. `think: false` for
+  thinking models. The answer is checked again; anything outside goes to review.
+- Prompt: the folder list first (the same for every document, so Ollama reuses it), then
+  file name and the first `--chars` characters. ordnig estimates the tokens against
+  `--num-ctx` and stops instead of letting Ollama cut the prompt.
+- Copies: `copy_when` per folder; the model lists the folders whose condition matches.
+- Year: newest date in the text or file name up to today, or the folder's `year` pattern;
+  copies always the newest date.
+- Sequential, one request per document, `--timeout` each (default 120 s); the model stays
+  loaded (`keep_alive`) and is loaded once with a longer timeout before the first file.
 - Reading: PDF text via Ghostscript (first 3 pages), OCR if there is none; images
   via OCR; ODF/OOXML from XML; legacy office via LibreOffice; `.eml` subject and
   body; text and HTML.
 
-Defaults `share` 0.7 and `similarity` 0.2; each owner tunes them with `sort --eval`.
+Default `--confidence` 0.7; the model rates itself, so each owner checks it with `sort --eval`.
+`--eval` reads filed documents without OCR (ordnig's PDF/A copies carry the text).
 
 ## Format assessment (`check`)
 
@@ -77,9 +79,9 @@ truncated PDF/JPEG/PNG, broken ZIP-based files, encryption, wrong extensions
 (libmagic), bad file names (encoding, NFD, Windows-invalid, reserved names),
 empty files and folders, duplicates (SHA-256).
 
-Copies made by a rule (`copy`) are intended duplicates: `sort` records the SHA-256 of
+Copies made by `sort` (`copy_when`) are intended duplicates: `sort` records the SHA-256 of
 every filed document in `sort-log.csv`; `check` lists a duplicate group in its own
-report section, not among the findings, when a rule filed that content at least as
+report section, not among the findings, when `sort` filed that content at least as
 many times. Renaming or moving a copy keeps it intended; one more identical file is a
 finding again ([ADR](adr/ADR-20261117-copies-only-through-rules.md)).
 
