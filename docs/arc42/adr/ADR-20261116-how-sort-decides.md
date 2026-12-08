@@ -25,3 +25,8 @@ No LLM: a fallback comes only if `--eval` and real use show many files in `_Revi
 3. No new dependency (scikit-learn), and every decision names the most similar
    archived document.
 4. Nothing is guessed; a misfiled letter is worse than one to look at.
+
+## Superseded (2026-12-08)
+
+Superseded by [`sort` asks a local language model](ADR-20261208-sort-asks-a-local-llm.md):
+no rules, no similarity search; the owner describes the folders in `folders.yaml`.

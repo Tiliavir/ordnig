@@ -20,7 +20,7 @@ class Names(unittest.TestCase):
 class Walk(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory(); self.root = Path(self.dir.name)
-        for f in ("b/2.txt", "b/1.txt", "a.txt", "home/Inbox/new.txt", "home/Inbox/.ordnig/rules.toml",
+        for f in ("b/2.txt", "b/1.txt", "a.txt", "home/Inbox/new.txt", "home/Inbox/.ordnig/folders.yaml",
                   "#recycle/x.txt", "@eaDir/x.txt", ".snapshot/x.txt", ".hidden/x.txt", "@mine/x.txt",
                   "Old/x.txt"):
             p = self.root / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text("x")
@@ -37,7 +37,7 @@ class Walk(unittest.TestCase):
 
     def test_without_inbox_the_inbox_is_part_of_it(self):
         self.assertIn("home/Inbox/new.txt", self.rel())
-        self.assertNotIn("home/Inbox/.ordnig/rules.toml", self.rel())      # state never
+        self.assertNotIn("home/Inbox/.ordnig/folders.yaml", self.rel())      # state never
 
     def test_inbox_equal_to_the_archive_is_not_skipped(self):
         self.assertIn("a.txt", self.rel(inbox=self.root))

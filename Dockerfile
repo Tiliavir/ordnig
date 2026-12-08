@@ -30,7 +30,7 @@ ARG ORDNIG_VERSION=dev
 
 # Last line: native libraries of the Java runtime (normally pulled in by the JRE package).
 RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends \
-      python3 file tini ca-certificates \
+      python3 python3-yaml file tini ca-certificates \
       ocrmypdf ghostscript img2pdf \
       tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng tesseract-ocr-frk \
       tesseract-ocr-fra tesseract-ocr-ita \
@@ -62,6 +62,7 @@ RUN chmod +x /usr/local/bin/ordnig \
       echo "LibreOffice: $(soffice --version | head -1)"; \
       echo "Ghostscript: $(gs --version)"; \
       echo "Python:      $(python3 --version)"; \
+      echo "PyYAML:      $(python3 -c 'import yaml; print(yaml.__version__)')"; \
       echo "Base:        $(. /etc/os-release && echo "$PRETTY_NAME")"; } > /opt/ordnig/versions.txt
 
 # Runs fine as any UID (docker run --user); LibreOffice gets a temp profile per job.

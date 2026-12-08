@@ -1,5 +1,5 @@
-"""Unit tests for src/sort.py (no external tools: text files only)."""
-import importlib.util, tempfile, unittest
+"""Unit tests for src/sort.py (no external tools: text files only; the model is a stub)."""
+import contextlib, csv, importlib.util, io, sys, tempfile, unittest
 from datetime import date
 from pathlib import Path
 
@@ -9,6 +9,7 @@ sort = importlib.util.module_from_spec(spec); spec.loader.exec_module(sort)
 
 TODAY = date(2026, 11, 16)
 DKB = "Deutsche Kreditbank AG Kontoauszug Girokonto Buchungen Lastschrift Gutschrift Saldo Kontonummer 1234567"
+Answer = sort.llm.Answer
 RV = "R+V Versicherung Hausratversicherung Versicherungsschein Beitragsrechnung Versicherungsnummer 7766554 Ihre Police Schaden"
 
 
@@ -24,177 +25,186 @@ class Tmp(unittest.TestCase):
         return p
 
 
-class Text(unittest.TestCase):
-    def test_tokens_keep_ids_drop_amounts(self):
-        self.assertEqual(sort.tokens("DKB Konto 12345678 Betrag 12,50 € am 03.11.2026 Größe"),
-                         ["dkb", "konto", "12345678", "betrag", "grösse"])   # casefold: ß -> ss
-
-    def test_year_is_newest_date_not_in_future(self):
-        text = "Geboren 1.2.1985, Brief vom 3. November 2026, fällig 01.12.2026, Zeitraum 2025-10-01"
-        self.assertEqual(sort.year_of(text, TODAY), 2026)
-        self.assertIsNone(sort.year_of("Rechnung Nr. 4711, Betrag 1.234,56", TODAY))
-        self.assertEqual(sort.year_of("Stand 31.12.25", TODAY), 2025)
-
-    def test_year_pattern_wins(self):
-        rx = sort.re.compile(r"Veranlagungszeitraum\s+(\d{4})")
-        self.assertEqual(sort.year_of("Bescheid vom 03.11.2026 Veranlagungszeitraum 2025", TODAY, rx), 2025)
-        self.assertIsNone(sort.year_of("Bescheid vom 03.11.2026", TODAY, rx))
-
-    def test_labels_and_groups(self):
-        self.assertEqual(sort.label_of("home/20_Finanzen/1_DKB/2024"), "home/20_Finanzen/1_DKB/{year}")
-        self.assertEqual(sort.label_of("60_Familie/Maren/Lebenslauf - 2014"), "60_Familie/Maren/Lebenslauf - 2014")
+FOLDERS_YAML = """
+review: _Prüfen
+folders:
+  - path: Bank/{year}
+  - path: Versicherung
+  - path: Steuer/{year}
+    year: 'Veranlagungszeitraum (\\\\d{4})'
+    copy_when: Jahresrechnungen
+"""
 
 
-class Config(Tmp):
-    def cfg(self, toml):
-        self.put("Inbox/.ordnig/rules.toml", toml)
-        return sort.load_config(self.root / "Inbox/.ordnig/rules.toml", self.root)
-
-    def test_missing_file_gives_defaults(self):
-        cfg = sort.load_config(self.root / "nope.toml", self.root)
-        self.assertEqual((cfg["rules"], cfg["thresholds"]["share"], cfg["review"]), ([], 0.7, "_Review"))
-
-    def test_strict_errors_listed_together(self):
-        with self.assertRaises(SystemExit) as e:
-            self.cfg('typo = 1\n[thresholds]\nshare = 2\n[folders]\nreview = "a/b"\n'
-                     '[[rule]]\ntarget = "not/there"\nany = ["("]\n')
-        msg = str(e.exception)
-        for part in ("typo", "thresholds.share", "folders.review", "folder missing: not/there", "invalid pattern"):
-            self.assertIn(part, msg)
-
-    def test_year_target_needs_parent_only(self):
-        (self.root / "Bank").mkdir()
-        cfg = self.cfg('[[rule]]\ntarget = "Bank/{year}"\nany = "DKB"\nyear = "Jahr (\\\\d{4})"\n')
-        self.assertEqual(cfg["rules"][0]["target"], "Bank/{year}")
-        with self.assertRaises(SystemExit):
-            self.cfg('[[rule]]\ntarget = "{year}/Bank"\nany = "DKB"\n')
-
-    def test_review_folder_is_configurable(self):
-        self.assertEqual(self.cfg('[folders]\nreview = "_Prüfen"\n')["review"], "_Prüfen")
-
-    def test_first_matching_rule_wins(self):
-        for d in ("Lohn", "Bank"): (self.root / d).mkdir()
-        cfg = self.cfg('[[rule]]\ntarget = "Lohn"\nall = ["Baloise", "Verdienstabrechnung"]\n'
-                       '[[rule]]\ntarget = "Bank"\nany = ["Baloise"]\nnone = ["Kündigung"]\n')
-        pick = lambda t: (sort.match_rule(cfg["rules"], t) or {}).get("target")
-        self.assertEqual(pick("Baloise Verdienstabrechnung Oktober"), "Lohn")
-        self.assertEqual(pick("Baloise Kontoauszug"), "Bank")
-        self.assertIsNone(pick("Baloise Kündigung"))
-
-
-class Copies(Tmp):
+class Archive(Tmp):
+    """An archive with the folders of FOLDERS_YAML (folders.yaml itself: test_folders.py)."""
     def setUp(self):
         super().setUp()
-        for d in ("Versicherung", "Steuer"): (self.root / d).mkdir()
-
-    def cfg(self, toml):
-        self.put("rules.toml", toml)
-        return sort.load_config(self.root / "rules.toml", self.root)
-
-    def test_rule_copies_into_tax_year(self):
-        cfg = self.cfg('[[rule]]\ntarget = "Versicherung"\nall = ["R\\\\+V", "Beitragsrechnung"]\n'
-                       'copy = "Steuer/{year}"\n')
-        f = self.put("in/a.txt", f"{RV} vom 05.01.2026")
-        r = sort.decide(f, self.root, cfg, None, "deu", TODAY)
-        self.assertEqual((r["target"], r["copies"]), ("Versicherung", ["Steuer/2026"]))
-
-    def test_copy_year_pattern(self):
-        cfg = self.cfg('[[rule]]\ntarget = "Versicherung"\nany = "Beitragsrechnung"\n'
-                       'copy = ["Steuer/{year}"]\ncopy_year = "Beitragsjahr (\\\\d{4})"\n')
-        r = sort.decide(self.put("in/a.txt", f"{RV} Beitragsjahr 2025 vom 05.01.2026"),
-                        self.root, cfg, None, "deu", TODAY)
-        self.assertEqual(r["copies"], ["Steuer/2025"])
-        r = sort.decide(self.put("in/b.txt", f"{RV} vom 05.01.2026"), self.root, cfg, None, "deu", TODAY)
-        self.assertEqual((r["target"], r["reason"]), (None, "no year found for the copy to Steuer/{year}"))
-
-    def test_copy_config_errors(self):
-        with self.assertRaises(SystemExit) as e:
-            self.cfg('[[rule]]\ntarget = "Versicherung"\nany = "x"\ncopy = "Missing/{year}"\n'
-                     'copy_year = "no group"\n')
-        self.assertIn("folder missing: Missing", str(e.exception))
-        self.assertIn("needs a group", str(e.exception))
-
-    def test_copy_safely_keeps_original(self):
-        a = self.put("Versicherung/a.txt", "inhalt")
-        dst = self.root / "Steuer/a.txt"
-        sort.copy_safely(a, dst)
-        self.assertEqual((a.read_text(), dst.read_text()), ("inhalt", "inhalt"))
-        with self.assertRaises(FileExistsError):
-            sort.copy_safely(a, dst)
+        for d in ("Bank", "Versicherung", "Steuer"): (self.root / d).mkdir()
+        self.put("Inbox/.ordnig/folders.yaml", FOLDERS_YAML)
+        self.config = sort.folders.load(self.root / "Inbox/.ordnig/folders.yaml", self.root)
 
 
-class Classify(Tmp):
-    def setUp(self):
-        super().setUp()
-        for i in range(4):
-            self.put(f"Bank/{2024 + i % 2}/a{i}.txt", f"{DKB} Datum 0{i + 1}.03.{2024 + i % 2} Brief {i}")
-            self.put(f"Versicherung/b{i}.txt", f"{RV} Schreiben {i}")
-        self.put("Bank/2024/a0_pdfa.pdf", "not a real PDF")      # version of the same document
-        self.put("Fotos/urlaub.jpg", "bild")
-        self.inbox = self.root / "Inbox"; self.inbox.mkdir()
-        self.cfg = sort.load_config(self.root / "nope.toml", self.root)
+class Stub:
+    """The model as sort sees it (prepare, ask). answer: an Answer, an LLMError, or text -> either."""
+    def __init__(self, answer, prepare_error=None):
+        self.answer, self.prepare_error, self.asked, self.prepared = answer, prepare_error, [], False
 
-    def learn(self):
-        docs, groups = sort.learn(self.root, self.inbox, self.cfg, self.root / "cache.json.gz", "deu", 1)
-        return docs, groups
+    def prepare(self):
+        if self.prepare_error:
+            raise self.prepare_error
+        self.prepared = True
 
-    def test_learns_one_text_per_document_skips_inbox_and_photos(self):
-        self.put("Inbox/neu.txt", DKB)
-        docs, _ = self.learn()
-        self.assertEqual(sorted(d["label"] for d in docs), ["Bank/{year}"] * 4 + ["Versicherung"] * 4)
+    def ask(self, name, text):
+        self.asked.append((name, text))
+        result = self.answer(text) if callable(self.answer) else self.answer
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-    def test_files_new_letter_with_year(self):
-        f = self.put("Inbox/neu.txt", f"{DKB} Datum 03.11.2026")
-        docs, _ = self.learn()
-        r = sort.decide(f, self.root, self.cfg, sort.Index(docs), "deu", TODAY)
-        self.assertEqual(r["target"], "Bank/2026")
 
-    def test_unsure_and_unreadable_go_to_review(self):
-        docs, _ = self.learn()
-        index = sort.Index(docs)
-        r = sort.decide(self.put("Inbox/x.txt", "Einladung Sommerfest Verein Grillen Musik Mitglieder Samstag Abend"),
-                        self.root, self.cfg, index, "deu", TODAY)
-        self.assertIsNone(r["target"])
-        r = sort.decide(self.put("Inbox/x.zip", "PK"), self.root, self.cfg, index, "deu", TODAY)
+class Decide(Archive):
+    def decide(self, answer, text, name="neu.txt", confidence=0.7):
+        f = self.put(f"Inbox/{name}", text)
+        return sort.decide(f, self.config, Stub(answer), "deu", TODAY, confidence)
+
+    def test_files_into_the_placed_folder(self):
+        r = self.decide(Answer("Versicherung", ("Steuer/{year}",), 0.92, "Jahresrechnung"), f"{RV} vom 05.01.2026")
+        self.assertEqual((r["target"], r["copies"], r["reason"]), ("Versicherung", ["Steuer/2026"], ""))
+        self.assertEqual(r["source"], "model 0.92: Jahresrechnung")
+
+    def test_year_from_the_file_name_and_no_year(self):
+        r = self.decide(Answer("Bank/{year}", (), 0.9, "x"), f"{DKB} ohne Datum", name="auszug_2025-03-01.txt")
+        self.assertEqual(r["target"], "Bank/2025")
+        r = self.decide(Answer("Bank/{year}", (), 0.9, "x"), f"{DKB} ohne Datum")
+        self.assertEqual((r["target"], r["copies"], r["reason"]), (None, [], "no year found for Bank/{year}"))
+
+    def test_below_threshold_goes_to_review_with_suggestion(self):
+        r = self.decide(Answer("Versicherung", (), 0.55, "eher Versicherung"), RV)
+        self.assertEqual((r["target"], r["reason"]), (None, "unsure (confidence 0.55 < 0.70)"))
+        self.assertEqual(r["suggestion"], "Versicherung (0.55: eher Versicherung)")
+        r = self.decide(Answer("Versicherung", (), 0.55, "eher Versicherung"), RV, confidence=0.5)
+        self.assertEqual(r["target"], "Versicherung")
+        r = self.decide(Answer("Versicherung", (), 0.7, "x"), RV)              # the threshold itself files
+        self.assertEqual(r["target"], "Versicherung")
+
+    def test_model_errors_go_to_review(self):
+        for err in ("no answer within 120 s", "folder not in folders.yaml: 'Urlaub'", "http://ollama:11434 not reachable"):
+            r = self.decide(sort.llm.LLMError(err), RV)
+            self.assertEqual((r["target"], r["reason"], r["suggestion"]), (None, f"model: {err}", ""))
+
+    def test_unreadable_and_empty_go_to_review_without_asking(self):
+        stub = Stub(Answer("Versicherung", (), 0.9, "x"))
+        r = sort.decide(self.put("Inbox/x.zip", "PK"), self.config, stub, "deu", TODAY, 0.7)
         self.assertIn("not readable", r["reason"])
-        r = sort.decide(self.put("Inbox/y.txt", f"{DKB} ohne Datum"), self.root, self.cfg, index, "deu", TODAY)
-        self.assertEqual((r["target"], r["reason"]), (None, "no year found for Bank/{year}"))
+        r = sort.decide(self.put("Inbox/kurz.txt", "Hallo"), self.config, stub, "deu", TODAY, 0.7)
+        self.assertEqual(r["reason"], "no text found")
+        self.assertEqual(stub.asked, [])
+
+
+class Evaluate(Archive):
+    def setUp(self):
+        super().setUp()
+        for i in range(3):
+            self.put(f"Bank/{2024 + i % 2}/a{i}.txt", f"{DKB} Datum 0{i + 1}.03.{2024 + i % 2}")
+            self.put(f"Versicherung/b{i}.txt", f"{RV} Schreiben {i}")
+        self.put("Bank/2024/a0.pdf", "not a real PDF")              # version of a0: one document
+        self.put("Bank/Archiv/alt.txt", DKB)                         # not a year folder, not described
+        self.put("Versicherung/foto.jpg", "bild")                    # no text without OCR
+
+    def test_examples_one_per_document_from_described_folders(self):
+        got = sorted((label, [p.name for p in paths]) for label, paths in sort.examples(self.root, self.config))
+        self.assertEqual([g for g in got if g[0] == "Bank/{year}"],
+                         [("Bank/{year}", ["a0.pdf", "a0.txt"]), ("Bank/{year}", ["a1.txt"]), ("Bank/{year}", ["a2.txt"])])
+        self.assertEqual(len([g for g in got if g[0] == "Versicherung"]), 4)
+
+    def test_measures_accuracy_per_confidence(self):
+        def by_text(text):
+            if "Kreditbank" in text:
+                return Answer("Bank/{year}", (), 0.95, "x")
+            if "Schreiben 2" in text:
+                return sort.llm.LLMError("no answer within 120 s")
+            return Answer("Bank/{year}", (), 0.6, "x")                   # wrong, but unsure
+        ev = sort.evaluate(Stub(by_text), self.root, self.config, 100, "deu", TODAY, sort.random.Random(1), 0.7)
+        self.assertEqual((ev["n"], ev["no_text"], sum(ev["errors"].values())), (6, 1, 1))   # the photo has no text
+        rows = {t: (auto, right) for t, auto, right in ev["rows"]}
+        self.assertEqual((rows[0.5], rows[0.7]), ((5, 3), (3, 3)))
+        self.assertEqual(ev["confusions"], {("Versicherung", "Bank/{year}"): 2})
+        self.assertEqual(ev["years"], [(True, True)] * 3)
+
+    def test_sample_limits_the_questions(self):
+        stub = Stub(Answer("Versicherung", (), 0.9, "x"))
+        ev = sort.evaluate(stub, self.root, self.config, 2, "deu", TODAY, sort.random.Random(1), 0.7)
+        self.assertEqual((ev["n"], len(stub.asked)), (2, 2))
+
+
+class Command(Archive):
+    """sort as a command: preview (dry run) and --apply, with llm.Model replaced by a Stub."""
+    def setUp(self):
+        super().setUp()
+        self.put("Bank/2025/alt.txt", DKB)
+        self.put("Inbox/auszug.txt", f"{DKB} Datum 03.11.2026")
+        self.put("Inbox/police.txt", RV)
+        self.stub = Stub(lambda text: Answer("Bank/{year}", (), 0.9, "x") if "Kreditbank" in text
+                         else Answer("Versicherung", (), 0.4, "x"))
+        self.created = []
+
+        def model(*args, **kw):
+            self.created.append((args, kw))
+            return self.stub
+        self.saved = [(sort.llm, "Model", sort.llm.Model), (sort.shutil, "which", sort.shutil.which)]
+        sort.llm.Model, sort.shutil.which = model, lambda tool: "/usr/bin/" + tool
+
+    def tearDown(self):
+        for obj, name, old in self.saved:
+            setattr(obj, name, old)
+        super().tearDown()
+
+    def run_sort(self, *args):
+        out = io.StringIO()
+        argv, sys.argv = sys.argv, ["sort.py", str(self.root), "--report", str(self.root / "r/sort.md"), *args]
+        try:
+            with contextlib.redirect_stdout(out):
+                code = sort.main()
+        finally:
+            sys.argv = argv
+        with open(self.root / "r/sort.csv", encoding="utf-8") as f:
+            return code, {r["file"]: r for r in csv.DictReader(f)}, out.getvalue()
+
+    def test_preview_logs_suggestions_and_moves_nothing(self):
+        code, rows, out = self.run_sort("--ollama-url", "http://gpu:11434", "--model", "llama3.2:3b", "--chars", "900")
+        self.assertEqual(code, sort.state.REVIEW)
+        self.assertEqual((rows["auszug.txt"]["status"], rows["auszug.txt"]["to"]), ("filed", "Bank/2026/auszug.txt"))
+        self.assertEqual((rows["police.txt"]["status"], rows["police.txt"]["suggestion"]),
+                         ("review", "Versicherung (0.40: x)"))
+        self.assertTrue((self.root / "Inbox/auszug.txt").exists() and not (self.root / "Bank/2026").exists())
+        self.assertFalse((self.root / "Inbox/_Prüfen").exists())
+        self.assertFalse((self.root / "Inbox/.ordnig/sort-log.csv").exists())
+        (url, name, cfg), kw = self.created[0]
+        self.assertEqual((url, name, cfg.paths, kw["chars"]), ("http://gpu:11434", "llama3.2:3b", self.config.paths, 900))
+        self.assertIn("Preview – nothing moved", out)
+
+    def test_apply_files_and_parks_the_unsure(self):
+        code, rows, _ = self.run_sort("--apply")
+        self.assertEqual(code, sort.state.REVIEW)
+        self.assertTrue((self.root / "Bank/2026/auszug.txt").exists())
+        self.assertTrue((self.root / "Inbox/_Prüfen/police.txt").exists())
+
+    def test_empty_inbox_does_not_load_the_model(self):
+        for f in ("auszug.txt", "police.txt"):
+            (self.root / "Inbox" / f).unlink()
+        code, rows, _ = self.run_sort()
+        self.assertEqual((code, rows, self.stub.prepared), (sort.state.OK, {}, False))
+
+    def test_unreachable_ollama_stops_the_run(self):
+        self.stub.prepare_error = sort.llm.LLMError("http://ollama:11434 not reachable: refused")
+        with self.assertRaises(SystemExit) as e:
+            self.run_sort("--apply")
+        self.assertIn("not reachable", str(e.exception.code))
+        self.assertTrue((self.root / "Inbox/auszug.txt").exists())
 
 
 class MountGuard(Tmp):
-    """An unmounted share must stop the run, not wipe what was learned (texts.json.gz)."""
-    def setUp(self):
-        super().setUp()
-        for i in range(30):
-            self.put(f"Bank/{i}.txt", f"{DKB} Brief {i}")
-        self.inbox = self.root / "Inbox"; self.inbox.mkdir()
-        self.cfg = sort.load_config(self.root / "nope.toml", self.root)
-        self.cache = self.root / "Inbox/.ordnig/texts.json.gz"
-
-    def learn(self, **kw):
-        return sort.learn(self.root, self.inbox, self.cfg, self.cache, "deu", 1, **kw)
-
-    def test_stops_when_most_known_documents_are_gone(self):
-        self.learn()
-        size = self.cache.stat().st_size
-        for i in range(20):
-            (self.root / f"Bank/{i}.txt").unlink()
-        with self.assertRaises(SystemExit) as e:
-            self.learn()
-        self.assertIn("only 10 of 30", str(e.exception))
-        self.assertEqual(self.cache.stat().st_size, size)          # cache untouched
-        docs, _ = self.learn(changed_ok=True)                      # on purpose: learn anew
-        self.assertEqual(len(docs), 10)
-
-    def test_small_changes_and_first_run_pass(self):
-        for i in range(25, 30):
-            (self.root / f"Bank/{i}.txt").unlink()
-        self.learn()                                               # first run: nothing known yet
-        for i in range(15, 25):
-            (self.root / f"Bank/{i}.txt").unlink()
-        docs, _ = self.learn()                                     # 15 of 25 left: more than half
-        self.assertEqual(len(docs), 15)
-
     def test_empty_mount_point_stops(self):
         (self.root / "documents").mkdir()
         real = sort.os.path.ismount
@@ -207,6 +217,7 @@ class MountGuard(Tmp):
             sort.check_mounts(self.root)
         finally:
             sort.os.path.ismount = real
+
 
 
 class Move(Tmp):
@@ -236,7 +247,7 @@ class Filing(Tmp):
 
     def decided(self, name, target=None, copies=(), text=None, reason=""):
         return {"file": self.put(f"Inbox/{name}", text or name), "target": target, "copies": list(copies),
-                "source": "rule x" if target else "", "reason": reason, "suggestion": ""}
+                "source": "model 0.90: x" if target else "", "reason": reason, "suggestion": ""}
 
     def test_preview_plans_without_moving(self):
         rs = [self.decided("a.pdf", "Bank/2026", ["Tax"]), self.decided("b.pdf", reason="unsure")]

@@ -45,20 +45,29 @@ docker run --rm -v /volume1/archive:/archive:ro -v "$PWD/report:/report" \
 ### Sort the inbox
 
 `sort` files new documents from the inbox (`<archive>/Inbox`, or any folder with `--inbox`)
-into the archive. It learns from the archive itself (every folder is a class, year
-folders become `{year}`) and follows your rules in `<inbox>/.ordnig/rules.toml`
-first ([example](docs/rules.example.toml)). Anything it is unsure about goes to
-`<inbox>/_Review/` (configurable) with a suggestion in the report.
-Rules can also file a copy elsewhere, e.g. into the tax year.
+into the archive. A local language model ([Ollama](https://ollama.com), CPU is enough) reads
+the start of each document and picks one of the folders you describe in
+`<inbox>/.ordnig/folders.yaml` ([example](docs/folders.example.yaml)); a folder can also ask
+for copies, e.g. into the tax year. Documents never leave your machine. Anything unsure, unreadable or
+without an answer goes to `<inbox>/_Review/` (configurable) with the model's suggestion in the report.
+
+[`compose.yaml`](compose.yaml) runs ordnig next to Ollama and pulls the model (`qwen3:4b`,
+about 2.5 GB, 4 GB RAM) on first use:
 
 ```sh
-docker run … ghcr.io/tiliavir/ordnig sort --eval    # how well would it sort? (uses the archive only)
-docker run … ghcr.io/tiliavir/ordnig sort           # preview
-docker run … ghcr.io/tiliavir/ordnig sort --apply   # move the files
+echo "ORDNIG_ARCHIVE=/volume1/archive" >> .env; echo "ORDNIG_USER=$(id -u):$(id -g)" >> .env
+docker compose run --rm ordnig sort --eval    # how well would it sort? (asks about filed documents)
+docker compose run --rm ordnig sort           # preview: suggestions only
+docker compose run --rm ordnig sort --apply   # move the files
 ```
 
+Ollama elsewhere (e.g. a machine with a GPU and a larger model):
+`docker run … -e ORDNIG_OLLAMA_URL=http://gpu-box:11434 -e ORDNIG_MODEL=qwen3:14b ghcr.io/tiliavir/ordnig sort`.
+Expect a few seconds per document on a CPU; `--confidence`, `--chars` and `--timeout`
+tune it (`… ordnig help`).
+
 For timers and cron jobs: exit code 0 done, 1 file errors, 2 setup (e.g. NAS
-share not mounted), 3 another run is active, 4 files wait in the review folder.
+share not mounted, Ollama not reachable), 3 another run is active, 4 files wait in the review folder.
 Details: [exit codes](docs/arc42/08-concepts.md#exit-codes).
 
 ### Check for bit rot regularly
