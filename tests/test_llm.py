@@ -1,42 +1,24 @@
-"""Unit tests for src/llm.py. Ollama is replaced by FakeOllama (same methods, no HTTP)."""
+"""Unit tests for src/llm.py: the answer check, and Model against a local HTTP server that
+speaks Ollama's API (no model needed)."""
 import http.server, importlib.util, json, threading, time, unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
-spec = importlib.util.spec_from_file_location("llm", SRC / "llm.py")
-llm = importlib.util.module_from_spec(spec); spec.loader.exec_module(llm)
 
-FOLDERS = [{"path": "Bank/{year}", "description": "Kontoauszüge", "copy_when": ""},
-           {"path": "Versicherung", "description": "", "copy_when": ""},
-           {"path": "Steuer/{year}", "description": "Steuerbescheide", "copy_when": "Jahresrechnungen, Dividenden"}]
-PATHS, COPY = ["Bank/{year}", "Versicherung", "Steuer/{year}"], ["Steuer/{year}"]
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, SRC / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+llm, folders = _load("llm"), _load("folders")
+
+FOLDERS = folders.Folders([folders.Folder("Bank/{year}", "Kontoauszüge"), folders.Folder("Versicherung"),
+                           folders.Folder("Steuer/{year}", "Steuerbescheide", copy_when="Jahresrechnungen, Dividenden")])
+PATHS, COPY = FOLDERS.paths, FOLDERS.copy_paths
 
 
 def answer(**kw):
     a = {"reason": "Kontoauszug der Bank", "folder": "Bank/{year}", "copies": [], "confidence": 0.9}
     return json.dumps({**a, **kw})
-
-
-class FakeOllama:
-    """Records the requests; replies with `reply` (a dict, or an exception to raise)."""
-    def __init__(self, reply=None, capabilities=("completion",), show_error=None):
-        self.reply, self.capabilities, self.show_error = reply, list(capabilities), show_error
-        self.calls = []
-
-    def show(self, model):
-        self.calls.append(("show", model))
-        if self.show_error:
-            raise self.show_error
-        return {"capabilities": self.capabilities}
-
-    def load(self, model, timeout):
-        self.calls.append(("load", model, timeout))
-
-    def chat(self, payload, timeout):
-        self.calls.append(("chat", payload, timeout))
-        if isinstance(self.reply, Exception):
-            raise self.reply
-        return self.reply
 
 
 def reply(content, **kw):
@@ -73,10 +55,10 @@ class Parse(unittest.TestCase):
 
 class Prompt(unittest.TestCase):
     def test_system_prompt_lists_folders_and_copy_conditions(self):
-        p = llm.system_prompt(FOLDERS)
-        for line in ("- Bank/{year}: Kontoauszüge", "- Versicherung\n", "- Steuer/{year}: Jahresrechnungen, Dividenden"):
+        p = llm.system_prompt(*FOLDERS.listing())
+        for line in ("- Bank/{year}: Kontoauszüge\n", "- Versicherung\n", "- Steuer/{year}: Jahresrechnungen, Dividenden"):
             self.assertIn(line, p)
-        self.assertIn('"copies" is always empty', llm.system_prompt(FOLDERS[:2]))
+        self.assertIn('"copies" is always empty', llm.system_prompt(["- Bank/{year}"], []))
 
     def test_schema_restricts_folders_and_copies(self):
         s = llm.schema(PATHS, COPY)
@@ -86,111 +68,95 @@ class Prompt(unittest.TestCase):
         self.assertEqual(llm.schema(PATHS, [])["properties"]["copies"]["maxItems"], 0)
 
 
-class Classify(unittest.TestCase):
-    def test_payload_sends_start_of_text_schema_and_low_temperature(self):
-        fake = FakeOllama(reply(answer()))
-        c = llm.Classifier(fake, "qwen3:4b", FOLDERS, chars=10, timeout=7)
-        c.prepare()
-        self.assertEqual(c.ask("auszug.pdf", "0123456789ABCDEF").folder, "Bank/{year}")
-        _, payload, timeout = fake.calls[-1]
-        self.assertEqual(timeout, 7)
-        self.assertEqual((payload["model"], payload["stream"], payload["options"]["temperature"]), ("qwen3:4b", False, 0))
-        self.assertEqual(payload["format"], c.schema)
-        self.assertEqual(payload["messages"][0]["content"], c.system)     # same prefix for every file
-        self.assertTrue(payload["messages"][1]["content"].endswith("\n0123456789"))
-        self.assertIn("auszug.pdf", payload["messages"][1]["content"])
-        self.assertNotIn("think", payload)                                # model cannot think
-
-    def test_thinking_switched_off_for_thinking_models(self):
-        fake = FakeOllama(reply(answer()), capabilities=("completion", "thinking"))
-        c = llm.Classifier(fake, "qwen3:4b", FOLDERS)
-        c.prepare()
-        c.ask("a.pdf", "text")
-        self.assertIs(fake.calls[-1][1]["think"], False)
-
-    def test_prepare_loads_the_model_with_a_long_timeout(self):
-        fake = FakeOllama()
-        llm.Classifier(fake, "m", FOLDERS, timeout=5).prepare()
-        self.assertEqual(fake.calls, [("show", "m"), ("load", "m", llm.LOAD_TIMEOUT)])
-
-    def test_prepare_fails_without_model_or_too_small_context(self):
-        fake = FakeOllama(show_error=llm.LLMError("HTTP 404: model 'm' not found", 404))
-        with self.assertRaises(llm.LLMError) as e:
-            llm.Classifier(fake, "m", FOLDERS).prepare()
-        self.assertIn("model m not pulled", str(e.exception))
-        fake = FakeOllama(show_error=llm.LLMError("http://x not reachable: refused"))
-        with self.assertRaises(llm.LLMError) as e:
-            llm.Classifier(fake, "m", FOLDERS).prepare()
-        self.assertEqual(str(e.exception), "http://x not reachable: refused")
-        with self.assertRaises(llm.LLMError) as e:
-            llm.Classifier(FakeOllama(), "m", FOLDERS, chars=5000, num_ctx=1024).prepare()
-        self.assertIn("--num-ctx", str(e.exception))
-
-    def test_errors_of_a_single_document(self):
-        for rep, msg in ((llm.LLMError("no answer within 1 s"), "no answer"),
-                         ({"error": "x"}, "without message"),
-                         (reply(answer(), done_reason="length"), "cut off"),
-                         (reply(answer(folder="Urlaub")), "not in folders.yaml")):
-            with self.subTest(msg=msg), self.assertRaises(llm.LLMError) as e:
-                llm.Classifier(FakeOllama(rep), "m", FOLDERS).ask("a.pdf", "text")
-            self.assertIn(msg, str(e.exception))
-
-
-class Http(unittest.TestCase):
-    """The real client against a tiny local server: errors become LLMError."""
+class Model(unittest.TestCase):
+    """Model against a local server: respond[path] is (status, JSON or bytes) or a function of the body."""
     def setUp(self):
         test = self
+        self.seen, self.respond = [], {"/api/show": (200, {"capabilities": ["completion"]}),
+                                       "/api/generate": (200, {"done": True}),
+                                       "/api/chat": (200, reply(answer()))}
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 test.seen.append((self.path, body))
-                status, data = test.respond(self.path, body)
+                r = test.respond[self.path]
+                status, data = r(body) if callable(r) else r
                 raw = data if isinstance(data, bytes) else json.dumps(data).encode()
                 try:
                     self.send_response(status); self.send_header("Content-Length", str(len(raw))); self.end_headers()
                     self.wfile.write(raw)
                 except (BrokenPipeError, ConnectionResetError):
                     pass                                     # the client gave up (timeout test)
-            def log_message(self, *a): pass
-        self.seen = []
+
+            def log_message(self, *a):
+                pass
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.client = llm.Ollama(f"http://127.0.0.1:{self.server.server_port}/")
+        self.url = f"http://127.0.0.1:{self.server.server_port}/"
 
     def tearDown(self):
         self.server.shutdown(); self.server.server_close()
 
-    def test_chat_round_trip(self):
-        self.respond = lambda path, body: (200, reply(answer()))
-        self.assertEqual(self.client.chat({"model": "m"}, 5)["message"]["content"], answer())
-        self.assertEqual(self.seen, [("/api/chat", {"model": "m"})])
+    def model(self, **kw):
+        return llm.Model(self.url, "qwen3:4b", FOLDERS, **kw)
 
-    def test_http_error_carries_ollamas_message(self):
-        self.respond = lambda path, body: (404, {"error": "model 'm' not found"})
+    def error(self, call):
         with self.assertRaises(llm.LLMError) as e:
-            self.client.show("m")
-        self.assertEqual((str(e.exception), e.exception.status), ("HTTP 404: model 'm' not found", 404))
+            call()
+        return str(e.exception)
 
-    def test_broken_response(self):
-        self.respond = lambda path, body: (200, b"<html>proxy</html>")
-        with self.assertRaises(llm.LLMError) as e:
-            self.client.chat({}, 5)
-        self.assertIn("broken response", str(e.exception))
+    def test_request_sends_start_of_text_schema_and_low_temperature(self):
+        m = self.model(chars=10, timeout=7)
+        m.prepare()
+        self.assertEqual(m.ask("auszug.pdf", "0123456789ABCDEF").folder, "Bank/{year}")
+        path, body = self.seen[-1]
+        self.assertEqual((path, body["model"], body["stream"], body["options"]["temperature"]),
+                         ("/api/chat", "qwen3:4b", False, 0))
+        self.assertEqual(body["format"], m.schema)
+        self.assertEqual(body["messages"][0]["content"], m.system)        # same prefix for every file
+        self.assertTrue(body["messages"][1]["content"].endswith("\n0123456789"))
+        self.assertIn("auszug.pdf", body["messages"][1]["content"])
+        self.assertNotIn("think", body)                                   # model cannot think
+
+    def test_prepare_checks_and_loads_the_model(self):
+        self.model().prepare()
+        self.assertEqual([(p, b["model"]) for p, b in self.seen], [("/api/show", "qwen3:4b"), ("/api/generate", "qwen3:4b")])
+
+    def test_thinking_switched_off_for_thinking_models(self):
+        self.respond["/api/show"] = (200, {"capabilities": ["completion", "thinking"]})
+        m = self.model()
+        m.prepare(); m.ask("a.pdf", "text")
+        self.assertIs(self.seen[-1][1]["think"], False)
+
+    def test_prepare_fails_without_model_or_too_small_context(self):
+        self.respond["/api/show"] = (404, {"error": "model 'qwen3:4b' not found"})
+        self.assertEqual(self.error(self.model().prepare),
+                         "model qwen3:4b not pulled (with compose: docker compose run --rm model): "
+                         "HTTP 404: model 'qwen3:4b' not found")
+        self.assertIn("--num-ctx", self.error(self.model(chars=5000, num_ctx=1024).prepare))
+
+    def test_errors_of_a_single_document(self):
+        for rep, msg in (((500, {"error": "out of memory"}), "HTTP 500: out of memory"),
+                         ((200, b"<html>proxy</html>"), "broken response"),
+                         ((200, [1]), "no JSON object"),
+                         ((200, {"error": "x"}), "response without message"),
+                         ((200, reply(answer(), done_reason="length")), "answer cut off"),
+                         ((200, reply(answer(folder="Urlaub"))), "not in folders.yaml")):
+            self.respond["/api/chat"] = rep
+            with self.subTest(msg=msg):
+                self.assertIn(msg, self.error(lambda: self.model().ask("a.pdf", "text")))
 
     def test_timeout(self):
-        def slow(path, body):
+        def slow(body):
             time.sleep(1.5); return 200, reply(answer())
-        self.respond = slow
-        with self.assertRaises(llm.LLMError) as e:
-            self.client.chat({}, 0.3)
-        self.assertEqual(str(e.exception), "no answer within 0.3 s")
+        self.respond["/api/chat"] = slow
+        self.assertEqual(self.error(lambda: self.model(timeout=0.3).ask("a.pdf", "text")), "no answer within 0.3 s")
 
     def test_unreachable(self):
         self.tearDown()
-        with self.assertRaises(llm.LLMError) as e:
-            self.client.chat({}, 2)
-        self.assertIn("not reachable", str(e.exception))
+        self.assertIn("not reachable", self.error(self.model().prepare))
         self.setUp()
 
 

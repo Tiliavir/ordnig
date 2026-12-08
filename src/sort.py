@@ -33,23 +33,20 @@ from datetime import date
 from email import policy
 from pathlib import Path
 
-import yaml
-
 def _load(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{name}.py")
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     return mod
-state, archive, versions, report, llm = _load("state"), _load("archive"), _load("versions"), _load("report"), _load("llm")
+state, archive, versions, report = _load("state"), _load("archive"), _load("versions"), _load("report")
+folders, llm = _load("folders"), _load("llm")
 migrate = _load("migrate")             # LibreOffice for legacy office files
 progress, progress_done = report.progress, report.progress_done
 
-REVIEW = "_Review"        # default; review in folders.yaml
 YEAR_DIR = re.compile(r"(19|20)\d\d")
-YEAR = "{year}"
+YEAR = folders.YEAR
 MIN_WORDS = 8            # fewer words: no usable text
 MAX_CHARS = 8000         # read per document (letterhead, subject, first pages); the model gets --chars
 PAGES = 3                # pages read from PDFs
-FOLDER_KEYS = {"path", "description", "year", "copy_when"}
 
 IMAGES = versions.IMAGES
 PLAIN = {"txt", "md", "csv", "tsv", "xml", "json"}
@@ -63,105 +60,6 @@ LEGACY = set(versions.ODF_FOR) - set(OOXML)         # doc, xls, rtf, wpd … -> 
 
 class Unreadable(Exception):
     """File cannot be read; the reason is in the message."""
-
-
-# ----------------------------------------------------------------- Configuration
-class _StrictLoader(yaml.SafeLoader):
-    """YAML without silently overwritten keys."""
-
-def _mapping(loader, node, deep=False):
-    seen = set()
-    for key_node, _ in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in seen:
-            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
-        seen.add(key)
-    return loader.construct_mapping(node, deep)
-
-_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
-
-
-def load_config(path: Path, root: Path):
-    """Reads folders.yaml strictly: unknown keys, broken patterns, missing folders are errors.
-    -> {"review": folder name, "folders": [{"path", "description", "year", "copy_when"}]}"""
-    old = path.with_name("rules.toml")
-    if old.exists():
-        raise SystemExit(f"{old} is no longer read (since 0.10): describe the folders in {path.name} "
-                         f"(example: docs/folders.example.yaml) and move rules.toml away.")
-    if not path.exists():
-        raise SystemExit(f"{path} missing: describe the archive's folders there "
-                         f"(example: docs/folders.example.yaml).")
-    try:
-        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
-    except (yaml.YAMLError, UnicodeDecodeError) as e:
-        raise SystemExit(f"{path}: {e}")
-    if not isinstance(raw, dict):
-        raise SystemExit(f"{path}: keys review and folders expected")
-    cfg, errors = {"review": REVIEW, "folders": []}, []
-    unknown = set(raw) - {"review", "folders"}
-    if unknown:
-        errors.append(f"unknown keys: {', '.join(sorted(map(str, unknown)))}")
-    if "review" in raw:
-        val = raw["review"]
-        if not (isinstance(val, str) and val.strip() and "/" not in val and not val.startswith(".")):
-            errors.append("review: folder name expected (no / and no leading dot)")
-        else:
-            cfg["review"] = val.strip()
-    folders = raw.get("folders")
-    if not (isinstance(folders, list) and folders):
-        errors.append("folders: list of folders expected (- path: …)")
-        folders = []
-    seen = set()
-    for i, f in enumerate(folders, 1):
-        if not isinstance(f, dict):
-            errors.append(f"folder {i}: path, description … expected"); continue
-        p = f.get("path")
-        where = f"folder {i}" + (f" ({p})" if isinstance(p, str) else "")
-        unknown = set(f) - FOLDER_KEYS
-        if unknown:
-            errors.append(f"{where}: unknown keys: {', '.join(sorted(map(str, unknown)))}")
-        if not (isinstance(p, str) and p.strip("/").strip()):
-            errors.append(f"{where}: path missing (a text, quoted if it is a number)"); continue
-        p = p.strip("/").strip()
-        if p.casefold() in seen:
-            errors.append(f"{where}: listed twice")
-        seen.add(p.casefold())
-        errors += _check_target(root, p, where)
-        entry = {"path": p, "description": "", "year": None, "copy_when": ""}
-        for key in ("description", "copy_when"):
-            val = f.get(key, "")
-            if not isinstance(val, str) or (key in f and not val.strip()):
-                errors.append(f"{where}: {key} must be a text")
-            else:
-                entry[key] = " ".join(val.split())
-        if "year" in f:
-            if YEAR not in p:
-                errors.append(f"{where}: year set, but path contains no {YEAR}")
-            entry["year"] = _compile(f["year"], f"{where}.year", errors, need_group=True)
-        cfg["folders"].append(entry)
-    if errors:
-        raise SystemExit(f"{path}:\n  " + "\n  ".join(errors))
-    return cfg
-
-def _compile(pattern, where, errors, need_group=False):
-    if not isinstance(pattern, str):
-        errors.append(f"{where}: pattern must be a text"); return None
-    try:
-        rx = re.compile(pattern, re.I | re.M)
-    except re.error as e:
-        errors.append(f"{where}: invalid pattern {pattern!r}: {e}"); return None
-    if need_group and rx.groups < 1:
-        errors.append(f"{where}: pattern needs a group for the year, e.g. (\\d{{4}})"); return None
-    return rx
-
-def _check_target(root: Path, target: str, where: str):
-    """The folder must exist; with {year} the folder above it (the year is created)."""
-    base = target.split("/" + YEAR)[0] if YEAR in target else target
-    if YEAR in target and target != YEAR and not target.endswith("/" + YEAR):
-        return [f"{where}: {YEAR} only possible as the last folder: {target}"]
-    if target == YEAR:
-        return [f"{where}: {YEAR} needs a folder above it"]
-    return [] if (root / base).is_dir() else [f"{where}: folder missing: {base}"]
 
 
 # ----------------------------------------------------------------- Reading text
@@ -263,57 +161,13 @@ def extract(p: Path, lang: str, ocr=True):
     return re.sub(r"\s+", " ", text).strip()[:MAX_CHARS]
 
 
-# ----------------------------------------------------------------- Dates
-# German month names: dates in German letters
-MONTHS = {"januar": 1, "jänner": 1, "jan": 1, "februar": 2, "feb": 2, "märz": 3, "maerz": 3, "mär": 3,
-          "april": 4, "apr": 4, "mai": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7, "august": 8, "aug": 8,
-          "september": 9, "sep": 9, "sept": 9, "oktober": 10, "okt": 10, "november": 11, "nov": 11,
-          "dezember": 12, "dez": 12}
-D_DOT = re.compile(r"(?<![\d.])(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})(?![\d.])")
-D_DOT2 = re.compile(r"(?<![\d.])(\d{2})\.(\d{2})\.(\d{2})(?![\d.])")
-D_ISO = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
-D_WORD = re.compile(r"(?<!\d)(\d{1,2})\.?\s+(" + "|".join(sorted(MONTHS, key=len, reverse=True)) +
-                    r")\.?\s+(\d{4})(?!\d)", re.I)
-
-def dates(text, today: date):
-    found = []
-    def add(y, m, d):
-        try:
-            dt = date(y, m, d)
-        except ValueError:
-            return
-        if 1950 <= y and dt <= today:
-            found.append(dt)
-    for d, m, y in D_DOT.findall(text):
-        add(int(y), int(m), int(d))
-    for d, m, y in D_DOT2.findall(text):
-        yy = int(y); add(2000 + yy if 2000 + yy <= today.year else 1900 + yy, int(m), int(d))
-    for y, m, d in D_ISO.findall(text):
-        add(int(y), int(m), int(d))
-    for d, mon, y in D_WORD.findall(text):
-        add(int(y), MONTHS[mon.casefold()], int(d))
-    return found
-
-def year_of(text, today: date, pattern=None):
-    """Year for filing: group 1 of the pattern, else the newest date up to today."""
-    if pattern is not None:
-        m = pattern.search(text)
-        if not m:
-            return None
-        g = m.group(1)
-        y = int(g) if g and g.isdigit() else None
-        return y if y and 1950 <= y <= today.year else None
-    ds = dates(text, today)
-    return max(ds).year if ds else None
-
-
 # ----------------------------------------------------------------- Deciding
 def describe(ans):
     """The model's answer for reports: folder (confidence: reason) + copies."""
     return f"{ans.folder} ({ans.confidence:.2f}: {ans.reason})" + \
         (f" + copies {', '.join(ans.copies)}" if ans.copies else "")
 
-def decide(path: Path, cfg, classifier, lang, today, confidence):
+def decide(path: Path, cfg, model, lang, today, confidence):
     """-> dict(target=folder relative to the archive or None, copies=[folders], source, reason, suggestion)."""
     res = {"target": None, "copies": [], "source": "", "reason": "", "suggestion": ""}
     try:
@@ -323,31 +177,17 @@ def decide(path: Path, cfg, classifier, lang, today, confidence):
     if words(text) < MIN_WORDS:
         res["reason"] = "no text found"; return res
     try:
-        ans = classifier.ask(path.name, text)
+        ans = model.ask(path.name, text)
     except llm.LLMError as e:
         res["reason"] = f"model: {e}"; return res
     res["suggestion"] = describe(ans)
     if ans.confidence < confidence:
         res["reason"] = f"unsure (confidence {ans.confidence:.2f} < {confidence:.2f})"; return res
     res["source"] = f"model {ans.confidence:.2f}: {ans.reason}"
-    dated = path.name + " " + text          # a date in the file name counts too
-    year_rx = {f["path"]: f["year"] for f in cfg["folders"]}
-    label = ans.folder
-    if YEAR in label:
-        y = year_of(dated, today, year_rx[label])
-        if y is None:
-            res["reason"] = f"no year found for {label}"; return res
-        label = label.replace(YEAR, str(y))
-    for k in ans.copies:
-        # Copies: the newest date, not the year pattern of that folder (it describes the
-        # letters filed *in* that folder, e.g. tax assessments, not the copied ones)
-        if YEAR in k:
-            y = year_of(dated, today)
-            if y is None:
-                res["reason"] = f"no year found for the copy to {k}"; return res
-            k = k.replace(YEAR, str(y))
-        res["copies"].append(k)
-    res["target"] = label
+    try:                                     # a date in the file name counts too
+        res["target"], res["copies"] = cfg.place(ans.folder, ans.copies, path.name + " " + text, today)
+    except folders.NoYear as e:
+        res["reason"] = str(e)
     return res
 
 
@@ -356,8 +196,7 @@ def examples(root: Path, cfg):
     """[(folder path as in folders.yaml, [versions of one document, best text first])] for the
     documents already filed in the described folders ({year}: every year folder below)."""
     out = []
-    for f in cfg["folders"]:
-        p = f["path"]
+    for p in cfg.paths:
         if YEAR in p:
             base = root / p.split("/" + YEAR)[0]
             dirs = sorted(d for d in base.iterdir() if d.is_dir() and YEAR_DIR.fullmatch(d.name))
@@ -384,11 +223,10 @@ def first_text(paths, lang):
             return path, text
     return None, ""
 
-def evaluate(classifier, root: Path, cfg, sample, lang, today, rng, confidence):
+def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
     """Asks the model about filed documents as if they were new and compares with their folder."""
     docs = examples(root, cfg)
     rng.shuffle(docs)
-    year_rx = {f["path"]: f["year"] for f in cfg["folders"]}
     asked, errors, no_text, seconds = [], Counter(), 0, 0.0
     years = []                                             # (year folder right?, year found?)
     for label, paths in docs:
@@ -399,11 +237,11 @@ def evaluate(classifier, root: Path, cfg, sample, lang, today, rng, confidence):
             no_text += 1; continue
         progress(f"Evaluating {len(asked) + sum(errors.values()) + 1}/{min(sample, len(docs))}: {path.name}")
         if YEAR in label:
-            y = year_of(path.name + " " + text, today, year_rx[label])
+            y = cfg.year(label, path.name + " " + text, today)
             years.append((y is not None and str(y) in path.relative_to(root).parts, y is not None))
         t0 = time.monotonic()
         try:
-            ans = classifier.ask(path.name, text)
+            ans = model.ask(path.name, text)
         except llm.LLMError as e:
             errors[str(e)[:80]] += 1; continue
         finally:
@@ -587,32 +425,31 @@ def main():
     if missing:
         sys.exit(f"Missing tools: {', '.join(missing)}")
     ostate.open()                    # also in preview: one run at a time, format checked
-    cfg = load_config(ostate.folders, root)
-    review = cfg["review"]
+    cfg = folders.load(ostate.folders, root)
+    review = cfg.review
     today = date.today()
     t0 = time.monotonic()
-    classifier = llm.Classifier(llm.Ollama(args.ollama_url), args.model, cfg["folders"],
-                                chars=args.chars, timeout=args.timeout, num_ctx=args.num_ctx)
-    model = [("Folders (folders.yaml)", len(cfg["folders"])),
-             ("  with copy_when", sum(1 for f in cfg["folders"] if f["copy_when"])),
+    model = llm.Model(args.ollama_url, args.model, cfg, chars=args.chars, timeout=args.timeout,
+                      num_ctx=args.num_ctx)
+    about = [("Folders (folders.yaml)", len(cfg.paths)), ("  with copy_when", len(cfg.copy_paths)),
              ("Model", args.model), ("Confidence from", f"{args.confidence:.2f}")]
     notes = [f"Folders: {ostate.folders}", f"Ollama: {args.ollama_url}"]
 
     def prepare():
         progress(f"Loading {args.model} …")
         try:
-            classifier.prepare()
+            model.prepare()
         except llm.LLMError as e:
             sys.exit(f"Ollama: {e}")
         progress_done()
 
     if args.eval:
         prepare()
-        ev = evaluate(classifier, root, cfg, args.sample, args.lang, today, random.Random(1), args.confidence)
+        ev = evaluate(model, root, cfg, args.sample, args.lang, today, random.Random(1), args.confidence)
         if not ev["n"]:
             sys.exit("No documents with text in the described folders – `ordnig run` first?")
         n = ev["n"]
-        table = model + [None, ("Checked (sample)", n), ("  without answer", sum(ev["errors"].values())),
+        table = about + [None, ("Checked (sample)", n), ("  without answer", sum(ev["errors"].values())),
                          ("Seconds per document", f"{ev['seconds']:.1f}")]
         for t, auto, right in ev["rows"]:
             mark = " ←" if t == args.confidence else ""
@@ -642,7 +479,7 @@ def main():
     results = []
     for i, f in enumerate(files, 1):
         progress(f"Sorting {i}/{len(files)}: {f.name}")
-        results.append({**decide(f, cfg, classifier, args.lang, today, args.confidence), "file": f})
+        results.append({**decide(f, cfg, model, args.lang, today, args.confidence), "file": f})
     progress_done()
     counts = file_all(results, root, inbox, review, args.apply)
 
@@ -662,7 +499,7 @@ def main():
     verb = "filed" if args.apply else "would be filed"
     table = [("In the inbox", len(files)), (f"  {verb}", counts["filed"]),
              ("    of these also copied", counts["copied"]), (f"  to {review}", counts["review"])] + \
-            ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + model
+            ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + about
     notes += ["" if args.apply else "Preview – nothing moved. To file: ordnig sort --apply",
               f"Run time {report.duration(time.monotonic() - t0)}"]
     write_sort_report(args.report, root, inbox, results, table, notes, args.apply)

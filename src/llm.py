@@ -1,13 +1,12 @@
 """
-llm.py – asks a local language model (Ollama) where an incoming document belongs.
+llm.py – the language model `sort` asks where a document belongs (Ollama, local by default).
 
-The model gets the start of the document and the fixed folder list of folders.yaml. Ollama's
-structured output (format = JSON schema) restricts the answer to those folders; the answer is
-still checked here, because a model may ignore the schema. A folder outside the list, a broken
-answer, an HTTP error or a timeout is an LLMError: sort then puts the file into the review folder.
-
-`Ollama` is the only part that talks HTTP (stdlib urllib); tests replace it with a fake that has
-the same three methods (show, load, chat).
+Interface: Model(...).prepare() once, then Model.ask(file name, text) -> Answer per document;
+LLMError when there is no usable answer. Everything about Ollama stays in here: its HTTP API
+(stdlib urllib), the request (folder list first, then the start of the document; temperature 0;
+the answer forced into a JSON schema with the listed folders as the only choices) and checking
+the answer again, because a model may ignore the schema.
+Tests check the protocol against a local HTTP server; `sort`'s tests replace Model as a whole.
 """
 import json, urllib.error, urllib.request
 from dataclasses import dataclass
@@ -21,77 +20,95 @@ ANSWER_TOKENS = 300       # room for the JSON answer
 
 
 class LLMError(Exception):
-    """The model gave no usable answer; the reason is in the message, status for HTTP errors."""
-
-    def __init__(self, msg, status=None):
-        super().__init__(msg)
-        self.status = status
+    """The model gave no usable answer; the reason is in the message."""
 
 
 @dataclass(frozen=True)
 class Answer:
-    folder: str           # one of the folder paths, {year} not filled in
-    copies: tuple         # folder paths with a copy condition, without folder
+    folder: str           # one of the listed folders, {year} not filled in
+    copies: tuple         # folders with copy_when, without folder
     confidence: float     # 0–1, as the model rates itself
     reason: str
 
 
-class Ollama:
-    """Ollama's HTTP API: https://docs.ollama.com/api"""
+class Model:
+    """Asks the model for one document at a time (sequentially: one model, one CPU)."""
 
-    def __init__(self, url: str):
-        self.url = url.rstrip("/")
+    def __init__(self, url, name, folders, chars=DEFAULTS["chars"], timeout=DEFAULTS["timeout"],
+                 num_ctx=DEFAULTS["num_ctx"]):
+        self.url, self.name, self.chars, self.timeout, self.num_ctx = url.rstrip("/"), name, chars, timeout, num_ctx
+        self.paths, self.copy_paths = folders.paths, folders.copy_paths
+        self.system = system_prompt(*folders.listing())
+        self.schema = schema(self.paths, self.copy_paths)
+        self.thinks = False
 
-    def _call(self, path, body, timeout):
+    def prepare(self):
+        """Before the first file: prompt fits the context, model pulled and loaded. LLMError if not."""
+        need = (len(self.system) + self.chars + 200) // CHARS_PER_TOKEN + ANSWER_TOKENS
+        if need > self.num_ctx:
+            raise LLMError(f"folder list and {self.chars} characters need about {need} tokens, "
+                           f"more than --num-ctx {self.num_ctx}: raise --num-ctx or shorten the descriptions")
+        info = self._call("/api/show", {"model": self.name}, 30,
+                          {404: f"model {self.name} not pulled (with compose: docker compose run --rm model)"})
+        # think=false switches off the reasoning of thinking models (slow on a CPU); other models
+        # refuse the field, so it is only sent to models that support it.
+        self.thinks = "thinking" in (info.get("capabilities") or [])
+        self._call("/api/generate", {"model": self.name, "keep_alive": KEEP_ALIVE}, max(self.timeout, LOAD_TIMEOUT))
+
+    def ask(self, name, text):
+        """-> Answer, or LLMError (no answer, timeout, answer outside the folder list)."""
+        body = {"model": self.name, "stream": False, "keep_alive": KEEP_ALIVE, "format": self.schema,
+                "options": {"temperature": 0, "num_ctx": self.num_ctx},
+                "messages": [{"role": "system", "content": self.system},
+                             {"role": "user", "content": f"File name: {name}\n\nStart of the document:\n"
+                                                         f"{text[:self.chars]}"}]}
+        if self.thinks:
+            body["think"] = False
+        resp = self._call("/api/chat", body, self.timeout)
+        if not isinstance(resp.get("message"), dict):
+            raise LLMError("response without message")
+        if resp.get("done_reason") == "length":
+            raise LLMError("answer cut off")
+        return parse(resp["message"].get("content"), self.paths, self.copy_paths)
+
+    def _call(self, path, body, timeout, meaning=None):
+        """POST to Ollama -> JSON object; every failure is an LLMError. meaning: text per HTTP status."""
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.load(r)
+                data = json.load(r)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
             try:
                 detail = json.loads(detail).get("error", detail)
             except (ValueError, AttributeError):
                 pass
-            raise LLMError(f"HTTP {e.code}: {str(detail).strip()[:200]}", e.code) from None
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, TimeoutError):
+            msg = f"HTTP {e.code}: {str(detail).strip()[:200]}"
+            raise LLMError(f"{meaning[e.code]}: {msg}" if meaning and e.code in meaning else msg) from None
+        except OSError as e:          # URLError (connect, timeout while connecting), TimeoutError (reading)
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, TimeoutError):
                 raise LLMError(f"no answer within {timeout} s") from None
-            raise LLMError(f"{self.url} not reachable: {e.reason}") from None
-        except TimeoutError:
-            raise LLMError(f"no answer within {timeout} s") from None
-        except OSError as e:
-            raise LLMError(f"{self.url}: {e}") from None
+            raise LLMError(f"{self.url} not reachable: {reason}") from None
         except ValueError as e:
             raise LLMError(f"broken response from {self.url}: {e}") from None
-
-    def show(self, model):
-        """Model details; HTTP 404 when the model is not pulled."""
-        return self._call("/api/show", {"model": model}, 30)
-
-    def load(self, model, timeout):
-        """A request without prompt loads the model into memory."""
-        self._call("/api/generate", {"model": model, "keep_alive": KEEP_ALIVE}, timeout)
-
-    def chat(self, payload, timeout):
-        return self._call("/api/chat", payload, timeout)
+        if not isinstance(data, dict):
+            raise LLMError(f"broken response from {self.url}: no JSON object")
+        return data
 
 
-def system_prompt(folders):
+def system_prompt(folder_lines, copy_lines):
     """The fixed part of every request: first in the prompt, so Ollama reuses it between files."""
     lines = ["You file incoming documents (letters, bills, statements, e-mails) into a personal archive.",
              "Pick the one folder from the list below where the document belongs.",
              '"{year}" in a folder stands for the year folder; it is filled in later, never choose a year.',
-             "", "Folders:"]
-    lines += [f"- {f['path']}" + (f": {f['description']}" if f.get("description") else "") for f in folders]
-    copies = [f for f in folders if f.get("copy_when")]
-    if copies:
-        lines += ["", "Some documents are needed in a second place too. Add a folder to \"copies\" only",
-                  "if the document matches the condition given for that folder:"]
-        lines += [f"- {f['path']}: {f['copy_when']}" for f in copies]
+             "", "Folders:", *folder_lines, ""]
+    if copy_lines:
+        lines += ["Some documents are needed in a second place too. Add a folder to \"copies\" only",
+                  "if the document matches the condition given for that folder:", *copy_lines]
     else:
-        lines += ["", '"copies" is always empty.']
+        lines += ['"copies" is always empty.']
     lines += ["", "Answer with JSON:",
               "- reason: one short sentence why, in the language of the document",
               "- folder: exactly one folder from the list",
@@ -135,52 +152,3 @@ def parse(content, paths, copy_paths):
         raise LLMError("reason is not a text")
     return Answer(folder, tuple(dict.fromkeys(c for c in copies if c != folder)), float(conf),
                   " ".join(reason.split()))
-
-
-class Classifier:
-    """Asks the model for one document at a time (sequentially: one model, one CPU)."""
-
-    def __init__(self, client, model, folders, chars=DEFAULTS["chars"], timeout=DEFAULTS["timeout"],
-                 num_ctx=DEFAULTS["num_ctx"]):
-        self.client, self.model, self.chars, self.timeout, self.num_ctx = client, model, chars, timeout, num_ctx
-        self.paths = [f["path"] for f in folders]
-        self.copy_paths = [f["path"] for f in folders if f.get("copy_when")]
-        self.system = system_prompt(folders)
-        self.schema = schema(self.paths, self.copy_paths)
-        self.thinks = False
-
-    def prepare(self):
-        """Before the first file: model pulled, prompt fits its context, model loaded. LLMError if not."""
-        need = (len(self.system) + self.chars + 200) // CHARS_PER_TOKEN + ANSWER_TOKENS
-        if need > self.num_ctx:
-            raise LLMError(f"folder list and {self.chars} characters need about {need} tokens, "
-                           f"more than --num-ctx {self.num_ctx}: raise --num-ctx or shorten the descriptions")
-        try:
-            info = self.client.show(self.model)
-        except LLMError as e:
-            if e.status == 404:
-                raise LLMError(f"model {self.model} not pulled: {e} (with compose: docker compose run --rm model)") from None
-            raise
-        # think=false switches off the reasoning of thinking models (slow on a CPU); other models
-        # refuse the field, so it is only sent to models that support it.
-        self.thinks = "thinking" in (info.get("capabilities") or [])
-        self.client.load(self.model, max(self.timeout, LOAD_TIMEOUT))
-
-    def payload(self, name, text):
-        p = {"model": self.model, "stream": False, "keep_alive": KEEP_ALIVE, "format": self.schema,
-             "options": {"temperature": 0, "num_ctx": self.num_ctx},
-             "messages": [{"role": "system", "content": self.system},
-                          {"role": "user", "content": f"File name: {name}\n\nStart of the document:\n"
-                                                      f"{text[:self.chars]}"}]}
-        if self.thinks:
-            p["think"] = False
-        return p
-
-    def ask(self, name, text):
-        """-> Answer, or LLMError (no answer, timeout, answer outside the folder list)."""
-        resp = self.client.chat(self.payload(name, text), self.timeout)
-        if not isinstance(resp, dict) or not isinstance(resp.get("message"), dict):
-            raise LLMError("response without message")
-        if resp.get("done_reason") == "length":
-            raise LLMError("answer cut off")
-        return parse(resp["message"].get("content"), self.paths, self.copy_paths)
