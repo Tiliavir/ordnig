@@ -2,7 +2,7 @@
 
 # --- veraPDF and a minimal Java runtime; curl, unzip, JDK and binutils (objcopy
 #     for jlink --strip-debug) stay here.
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS java
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS java
 
 ARG DEBIAN_FRONTEND=noninteractive
 # veraPDF publishes only a "latest" installer; CI smoke-tests every build.
@@ -23,7 +23,7 @@ RUN jlink --add-modules java.base,java.compiler,java.logging,java.xml,jdk.crypto
  && JAVA_HOME=/opt/java /opt/verapdf/verapdf --version
 
 # --- Runtime image
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ORDNIG_VERSION=dev
