@@ -4,6 +4,8 @@ Status: Accepted (2026-11-24, proposed 2026-11-17)
 
 Point 1 partly superseded by [Defaults, no searching](ADR-20261125-defaults-no-searching.md);
 points 2 and 3 partly by [No migrations before production](ADR-20261125-no-migrations-before-production.md).
+Since 0.10 the folder holds `folders.yaml` instead of rules and no cached texts
+([`sort` asks a local language model](ADR-20261208-sort-asks-a-local-llm.md)).
 
 ## Decision
 

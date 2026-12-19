@@ -5,7 +5,7 @@ Exit codes (for cron, systemd and scripts):
   0  all done
   1  errors in single files (read the report) or crash
   2  wrong call or setup: archive/inbox missing or not mounted, read-only, tools missing,
-     bad rules.toml, data from a newer or older version
+     bad folders.yaml, Ollama or model missing, data from a newer or older version
   3  another run is using the same .ordnig folder right now
   4  sort: done, but files wait in the review folder
   (bit rot check: 1 if files changed or are missing)
@@ -15,7 +15,7 @@ There is one .ordnig folder for everything that stays between runs: in the inbox
 different versions. It holds a lock and its format version (version.json).
 
 This module is the only one that knows the files in it: callers use a State and ask it for
-facts (converted originals, rule copies, the checksum baseline …), never for file names or
+facts (converted originals, sort copies, the checksum baseline …), never for file names or
 log columns. Writers call State.open() first: inbox present and writable, lock, format.
 """
 import contextlib, csv, fcntl, json, os, re, shutil, socket, sys, time
@@ -27,7 +27,7 @@ INBOX, STATE = "Inbox", ".ordnig"
 FORMAT = 2               # layout of the .ordnig folders; +1 on every incompatible change
 MIGRATIONS = {}          # {old version: function(folder, archive)} lifts a folder by one version
 # The files of the state folder (see docs/arc42/08-concepts.md)
-RULES, TEXTS, BASELINE = "rules.toml", "texts.json.gz", "manifest.sha256"
+FOLDERS, BASELINE = "folders.yaml", "manifest.sha256"
 RUN_LOG, SORT_LOG = "run-log.csv", "sort-log.csv"
 RUN_FIELDS = ["source", "action", "target", "status", "pdfa", "note", "time", "seconds"]
 RUN_PATHS = ("source", "target")          # stored relative to the archive
@@ -78,7 +78,7 @@ def check_old_names(folder: Path):
     old = [n for n in OLD_NAMES if (folder / n).exists()]
     if old:
         stop(f"{folder} was written by a German ordnig version ({', '.join(old)}).\n"
-             f"Its state is not migrated: move {folder} away; rules go to rules.toml with the English keys.")
+             f"Its state is not migrated: move {folder} away; folders go to folders.yaml.")
 
 
 def lock(path: Path):
@@ -176,7 +176,7 @@ class State:
         self.root = Path(root).resolve()
         self.inbox = inbox_dir(self.root, inbox)
         self.dir = self.inbox / STATE
-        self.rules, self.texts, self.baseline = self.dir / RULES, self.dir / TEXTS, self.dir / BASELINE
+        self.folders, self.baseline = self.dir / FOLDERS, self.dir / BASELINE
         self.run_log, self.sort_log = self.dir / RUN_LOG, self.dir / SORT_LOG
 
     def open(self):
@@ -251,8 +251,8 @@ class State:
             for r in rows:
                 w.writerow({**r, "copies": COPY_SEP.join(r["copies"])})
 
-    def rule_copies(self):
-        """Contents that sort filed several times by a rule: SHA-256 -> number of instances
+    def sort_copies(self):
+        """Contents that sort filed several times (original + copies): SHA-256 -> number of instances
         {to, copies…}. Recognised by content, so renaming or moving changes nothing."""
         counts = {}
         for r in _read_csv(self.sort_log, SORT_FIELDS):
@@ -319,7 +319,7 @@ def stop(msg, code=SETUP):
 
 
 def run(main):
-    """Runs main(); sys.exit("text") (missing archive, bad rules …) becomes exit code 2."""
+    """Runs main(); sys.exit("text") (missing archive, bad folders.yaml …) becomes exit code 2."""
     try:
         code = main()
     except SystemExit as e:

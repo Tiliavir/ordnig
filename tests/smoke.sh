@@ -3,6 +3,7 @@
 # In CI it runs inside the image; locally: ORDNIG_LIB=src PATH=src:$PATH tests/smoke.sh
 set -euo pipefail
 
+TESTS=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d)
 export ORDNIG_SRC=$W/archive ORDNIG_OUT=$W/report
 mkdir -p "$ORDNIG_SRC/Briefe" "$ORDNIG_SRC/Scans" "$ORDNIG_SRC/Inbox" "$W/gen"
@@ -95,13 +96,24 @@ soffice --headless --convert-to pdf konto*.txt vers*.txt neu.txt jahr.txt >/dev/
 mv konto*.pdf "$S/Bank/2025/"; mv vers*.pdf "$S/Versicherung/"
 cp neu.pdf "$S/Inbox/auszug.pdf"
 cp jahr.pdf "$S/Inbox/beitrag.pdf"
-cat > "$S/Inbox/.ordnig/rules.toml" <<'EOF'
-[[rule]]
-name = "Jahresbeitrag"
-target = "Versicherung"
-all = ['Hausratversicherung', 'Jahresbeitrag']
-copy = "Steuer/{year}"
+cat > "$S/Inbox/.ordnig/folders.yaml" <<'EOF'
+folders:
+  - path: Bank/{year}
+    description: Kontoauszüge der Bank
+  - path: Versicherung
+    description: Hausrat
+  - path: Steuer/{year}
+    description: Steuerbescheide
+    copy_when: Jahresbeiträge von Versicherungen
 EOF
+# no model in CI: a fake Ollama speaks the same HTTP API (tests/fake_ollama.py)
+python3 -I "$TESTS/fake_ollama.py" "$W/ollama.port" &
+fake=$!
+trap 'kill "$fake" 2>/dev/null || true' EXIT
+for _ in $(seq 100); do [[ -s $W/ollama.port ]] && break; sleep 0.1; done
+[[ -s $W/ollama.port ]] || fail "fake Ollama did not start"
+ORDNIG_OLLAMA_URL=http://127.0.0.1:$(cat "$W/ollama.port")
+export ORDNIG_OLLAMA_URL
 gs -q -dNOPAUSE -dBATCH -sDEVICE=pnggray -r300 -o "$S/Inbox/scan.png" neu.pdf
 cp "$S/Bank/2025/konto1.pdf" "$S/Inbox/doppelt.pdf"
 printf 'PK\005\006%018d' 0 > "$S/Inbox/archiv.zip"
@@ -127,18 +139,24 @@ for f in Versicherung/beitrag.pdf Steuer/2026/beitrag.pdf Bank/2026/auszug.pdf B
   [[ -s $S/$f ]] || { cat "$W/sort.txt" "$ORDNIG_OUT"/*-sort.csv; fail "sort: missing $f"; }
 done
 [[ -z $(find "$S/Inbox" -maxdepth 1 -type f) ]] || fail "sort left files in the inbox"
-for f in texts.json.gz sort-log.csv version.json; do
+for f in sort-log.csv version.json; do
   [[ -s $S/Inbox/.ordnig/$f ]] || fail "sort: missing Inbox/.ordnig/$f"
 done
 ORDNIG_SRC=$S ordnig sort --eval | grep -q 'Year right' || fail "sort --eval"
 
-# check: the rule copy stays intended after a rename (matched by content), not a duplicate finding
+# exit code 2: Ollama not reachable – stop before anything moves
+cp neu.pdf "$S/Inbox/later.pdf"
+rc=0; ORDNIG_SRC=$S ORDNIG_OLLAMA_URL=http://127.0.0.1:9 ordnig sort --apply > "$W/sort-down.txt" 2>&1 || rc=$?
+[[ $rc == 2 && -e $S/Inbox/later.pdf ]] || { cat "$W/sort-down.txt"; fail "sort without Ollama: exit $rc, expected 2"; }
+rm "$S/Inbox/later.pdf"
+
+# check: the sort copy stays intended after a rename (matched by content), not a duplicate finding
 mv "$S/Versicherung/beitrag.pdf" "$S/Versicherung/beitrag-2026.pdf"
 mkdir -p "$W/check-sort"
 ORDNIG_SRC=$S ORDNIG_OUT=$W/check-sort ordnig check > /dev/null
 rep=$(echo "$W"/check-sort/*-check/report.md)
-grep -qF "\`Steuer/2026/beitrag.pdf\` = \`Versicherung/beitrag-2026.pdf\`" "$rep" || fail "check: renamed rule copy not intended"
-! grep 'beitrag' "$rep" | grep -q '⧉' || fail "check: rule copy reported as duplicate"
+grep -qF "\`Steuer/2026/beitrag.pdf\` = \`Versicherung/beitrag-2026.pdf\`" "$rep" || fail "check: renamed sort copy not intended"
+! grep 'beitrag' "$rep" | grep -q '⧉' || fail "check: sort copy reported as duplicate"
 
 # verify: a changed file is exit code 1 (for cron/systemd)
 echo x >> "$ORDNIG_SRC/Briefe/konto.xls"

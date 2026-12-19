@@ -3,6 +3,8 @@
 Status: Accepted (2026-11-24, proposed 2026-11-23)
 
 Inbox lookup in point 2 superseded by [Defaults, no searching](ADR-20261125-defaults-no-searching.md).
+Rules file, its keys and the `sort` options in points 2 and 3 replaced by `folders.yaml` (`review`,
+`folders` with `path`, `description`, `year`, `copy_when`) ([ADR](ADR-20261208-sort-asks-a-local-llm.md)).
 
 ## Decision
 

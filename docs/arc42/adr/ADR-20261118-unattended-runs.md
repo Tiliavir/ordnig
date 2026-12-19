@@ -2,6 +2,9 @@
 
 Status: Accepted (2026-11-24, proposed 2026-11-18)
 
+Point 3: since 0.10 only the empty-mount check remains; with no cache there is nothing
+learned to protect ([ADR](ADR-20261208-sort-asks-a-local-llm.md)).
+
 ## Decision
 
 1. **Exit codes:** 0 done · 1 file errors or crash · 2 wrong call or setup · 3 locked ·

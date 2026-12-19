@@ -3,7 +3,7 @@
 ## Checks
 
 ```sh
-python3 -m unittest discover -s tests -v        # unit tests, stdlib only
+python3 -m unittest discover -s tests -v        # unit tests: stdlib + PyYAML (python3-yaml), no model needed
 docker build -t ordnig:test .
 docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint bash ordnig:test /tests/smoke.sh
 ```

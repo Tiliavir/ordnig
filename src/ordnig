@@ -26,18 +26,23 @@ Options for run (passed to the converter):
   -j N               files in parallel (default: number of CPUs)
   --inbox PATH       inbox (default $SRC/Inbox)
 
-Options for sort:
+Options for sort (folders described in <inbox>/.ordnig/folders.yaml):
   --apply            really move the files (otherwise preview)
-  --eval             measure on the archive itself how well sorting works
+  --eval             ask the model about filed documents: how often would it be right?
   --inbox PATH       inbox (default $SRC/Inbox)
-  --sample N         documents for --eval (default 2000)
-  --archive-changed  many known documents are gone on purpose (archive reorganised)
+  --sample N         documents for --eval (default 300)
+  --ollama-url URL   Ollama server (env ORDNIG_OLLAMA_URL, default http://ollama:11434)
+  --model NAME       model (env ORDNIG_MODEL, default qwen3:4b)
+  --confidence 0.7   file only from this confidence on, else the review folder
+  --chars 1500       characters of the document the model reads
+  --timeout 120      seconds per document
+  --num-ctx 8192     context of the model in tokens
 
 Exit codes: 0 done · 1 errors in single files (sort, run) or changed/missing files
-(verify) · 2 wrong call or setup (not mounted, read-only, bad rules.toml, data from a
-newer or older version) · 3 another run holds the lock · 4 sort: files wait in the review folder
+(verify) · 2 wrong call or setup (not mounted, read-only, bad folders.yaml, Ollama or
+model missing, data from a newer or older version) · 3 another run holds the lock · 4 sort: files wait in the review folder
 
-State between runs (rules, learned texts, logs, checksums, lock) lives in <inbox>/.ordnig/
+State between runs (folders.yaml, logs, checksums, lock) lives in <inbox>/.ordnig/
 (inbox: $SRC/Inbox or --inbox; run and sort need it to exist).
 
 Mounts: archive -> $SRC, reports -> $OUT

@@ -2,20 +2,21 @@
 """
 sort.py – files incoming mail from the inbox into the archive.
 
-For every file in the inbox (<archive>/Inbox or --inbox):
+For every file in the inbox (<archive>/Inbox or --inbox), one after the other:
   1. Read the text: PDF (no text: OCR), image (OCR), Office/ODF, e-mail (.eml), text.
-  2. Rules from <inbox>/.ordnig/rules.toml: the first match wins.
-  3. Otherwise the most similar documents of the archive vote (k nearest neighbours, TF-IDF).
-     It learns from the archive itself: every folder is a class, year folders
-     (2019, 2020 …) become {year}; the year comes from the newest date in the document.
-  4. Unsure, unreadable, no date for {year} or already filed: <inbox>/_Review/ (configurable).
-  Rules can also make copies (copy = "…/0_Tax/{year}"), e.g. for taxes.
+  2. A local language model (Ollama, see llm.py) gets the file name, the start of the text and
+     the folders described in <inbox>/.ordnig/folders.yaml; it picks one folder and the copy
+     folders whose copy_when condition the document matches (e.g. the tax year).
+  3. {year} in a folder: the year comes from the newest date in the document or the folder's
+     year pattern.
+  4. Unreadable, no text, no answer, an answer outside folders.yaml, confidence below
+     --confidence, no year for {year} or already filed: <inbox>/_Review/ (configurable).
 
-Without --apply only a preview. --eval measures on the archive itself how well this works.
+Without --apply only a preview (the suggestions are in the report). --eval asks the model about
+documents already in the archive and shows how often it would have been right.
 Everything that stays between runs lives in <inbox>/.ordnig/ (the container may run on any
-machine): rules.toml, texts.json.gz (texts read from the archive = what was learned),
-sort-log.csv (every filing with --apply), version.json (format version) and lock (one run
-at a time). If a share is not mounted, sort stops instead of dropping what it learned.
+machine): folders.yaml, sort-log.csv (every filing with --apply), version.json (format version)
+and lock (one run at a time).
 Exit codes: see state.py (0 ok, 1 file errors, 2 call/setup, 3 locked, 4 review folder not empty).
 Files are moved, never overwritten or deleted; across drives they are first copied and
 compared by SHA-256, then the original is removed.
@@ -25,10 +26,9 @@ Usage:
   python3 sort.py /archive --apply              # file
   python3 sort.py /archive --eval               # measure accuracy on the archive
 """
-import argparse, csv, email, multiprocessing, gzip, hashlib, heapq, html, importlib.util, json, math, os, random, re, \
-    shutil, subprocess, sys, tempfile, time, tomllib, unicodedata, zipfile
+import argparse, csv, email, hashlib, html, importlib.util, os, random, re, shutil, subprocess, sys, \
+    tempfile, time, zipfile
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 from email import policy
 from pathlib import Path
@@ -38,19 +38,15 @@ def _load(name):
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     return mod
 state, archive, versions, report = _load("state"), _load("archive"), _load("versions"), _load("report")
+folders, llm = _load("folders"), _load("llm")
 migrate = _load("migrate")             # LibreOffice for legacy office files
 progress, progress_done = report.progress, report.progress_done
 
-REVIEW = "_Review"        # default; [folders] review in rules.toml
 YEAR_DIR = re.compile(r"(19|20)\d\d")
-YEAR = "{year}"
+YEAR = folders.YEAR
 MIN_WORDS = 8            # fewer words: no usable text
-MAX_CHARS = 8000         # read and stored per document (letterhead, subject, first pages)
+MAX_CHARS = 8000         # read per document (letterhead, subject, first pages); the model gets --chars
 PAGES = 3                # pages read from PDFs
-TOP_TERMS = 60           # strongest terms per document in the index
-DEFAULTS = {"k": 7, "share": 0.7, "similarity": 0.2}
-SHRINK_MIN = 20          # mount guard: from this many known documents per area …
-SHRINK_KEEP = 0.5        # … at least this share must still be there
 
 IMAGES = versions.IMAGES
 PLAIN = {"txt", "md", "csv", "tsv", "xml", "json"}
@@ -64,114 +60,6 @@ LEGACY = set(versions.ODF_FOR) - set(OOXML)         # doc, xls, rtf, wpd … -> 
 
 class Unreadable(Exception):
     """File cannot be read; the reason is in the message."""
-
-
-# ----------------------------------------------------------------- Configuration
-def load_config(path: Path, root: Path):
-    """Reads rules.toml strictly: unknown keys, broken patterns, missing targets are errors."""
-    cfg = {"ignore": [], "thresholds": dict(DEFAULTS), "year": {}, "rules": [], "review": REVIEW}
-    if not path.exists():
-        return cfg
-    try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
-        raise SystemExit(f"{path}: {e}")
-    errors = []
-    unknown = set(raw) - {"ignore", "thresholds", "year", "folders", "rule"}
-    if unknown:
-        errors.append(f"unknown keys: {', '.join(sorted(unknown))}")
-    ign = raw.get("ignore", [])
-    if not (isinstance(ign, list) and all(isinstance(x, str) for x in ign)):
-        errors.append("ignore: list of folders expected")
-    else:
-        cfg["ignore"] = [x.strip("/") for x in ign]
-        errors += [f"ignore: folder missing: {x}" for x in cfg["ignore"] if not (root / x).is_dir()]
-    folders = raw.get("folders", {})
-    for key, val in folders.items():
-        if key != "review":
-            errors.append(f"folders: unknown key {key}")
-        elif not (isinstance(val, str) and val.strip() and "/" not in val and not val.startswith(".")):
-            errors.append("folders.review: folder name expected (no / and no leading dot)")
-        else:
-            cfg["review"] = val.strip()
-    th = raw.get("thresholds", {})
-    for key, val in th.items():
-        if key not in DEFAULTS:
-            errors.append(f"thresholds: unknown key {key}")
-        elif key == "k" and not (isinstance(val, int) and val >= 1):
-            errors.append("thresholds.k: whole number ≥ 1 expected")
-        elif key != "k" and not (isinstance(val, (int, float)) and 0 <= val <= 1):
-            errors.append(f"thresholds.{key}: number between 0 and 1 expected")
-        else:
-            cfg["thresholds"][key] = val
-    for target, pattern in raw.get("year", {}).items():
-        if YEAR not in target:
-            errors.append(f"year: {target} contains no {YEAR}")
-        rx = _compile(pattern, f"year.{target}", errors, need_group=True)
-        if rx:
-            cfg["year"][target.strip("/")] = rx
-        errors += _check_target(root, target, f"year.{target}")
-    rules = raw.get("rule", [])
-    if not isinstance(rules, list):
-        errors.append("rule: [[rule]] entries expected")
-        rules = []
-    for i, r in enumerate(rules, 1):
-        where = f"rule {i}" + (f" ({r['name']})" if isinstance(r.get("name"), str) else "")
-        unknown = set(r) - {"name", "target", "any", "all", "none", "year", "copy", "copy_year"}
-        if unknown:
-            errors.append(f"{where}: unknown keys: {', '.join(sorted(unknown))}")
-        target = r.get("target")
-        if not isinstance(target, str) or not target.strip("/"):
-            errors.append(f"{where}: target missing"); continue
-        errors += _check_target(root, target, where)
-        rule = {"name": r.get("name") or target, "target": target.strip("/"), "year": None}
-        for key in ("any", "all", "none"):
-            vals = r.get(key, [])
-            vals = [vals] if isinstance(vals, str) else vals
-            if not (isinstance(vals, list) and all(isinstance(v, str) for v in vals)):
-                errors.append(f"{where}: {key} must be a text or a list of texts"); vals = []
-            rule[key] = [rx for v in vals if (rx := _compile(v, f"{where}.{key}", errors))]
-        if not rule["any"] and not rule["all"]:
-            errors.append(f"{where}: any or all needed")
-        if "year" in r:
-            if YEAR not in rule["target"]:
-                errors.append(f"{where}: year set, but target contains no {YEAR}")
-            rule["year"] = _compile(r["year"], f"{where}.year", errors, need_group=True)
-        copy = r.get("copy", [])
-        copy = [copy] if isinstance(copy, str) else copy
-        if not (isinstance(copy, list) and all(isinstance(k, str) and k.strip("/") for k in copy)):
-            errors.append(f"{where}: copy must be a folder or a list of folders"); copy = []
-        for k in copy:
-            errors += _check_target(root, k, f"{where}.copy")
-        rule["copy"] = [k.strip("/") for k in copy if k.strip("/") != rule["target"]]
-        rule["copy_year"] = None
-        if "copy_year" in r:
-            if not any(YEAR in k for k in rule["copy"]):
-                errors.append(f"{where}: copy_year set, but no copy with {YEAR}")
-            rule["copy_year"] = _compile(r["copy_year"], f"{where}.copy_year", errors, need_group=True)
-        cfg["rules"].append(rule)
-    if errors:
-        raise SystemExit(f"{path}:\n  " + "\n  ".join(errors))
-    return cfg
-
-def _compile(pattern, where, errors, need_group=False):
-    if not isinstance(pattern, str):
-        errors.append(f"{where}: pattern must be a text"); return None
-    try:
-        rx = re.compile(pattern, re.I | re.M)
-    except re.error as e:
-        errors.append(f"{where}: invalid pattern {pattern!r}: {e}"); return None
-    if need_group and rx.groups < 1:
-        errors.append(f"{where}: pattern needs a group for the year, e.g. (\\d{{4}})"); return None
-    return rx
-
-def _check_target(root: Path, target: str, where: str):
-    """The target must exist; with {year} the folder above it (the year is created)."""
-    target = target.strip("/")
-    base = target.split("/" + YEAR)[0] if YEAR in target else target
-    if YEAR in target and not target.endswith("/" + YEAR):
-        return [f"{where}: {YEAR} only possible as the last folder: {target}"]
-    return [] if (root / base).is_dir() else [f"{where}: folder missing: {base}"]
 
 
 # ----------------------------------------------------------------- Reading text
@@ -244,7 +132,7 @@ def legacy_text(p: Path):
         return pdf_text(pdf)
 
 def extract(p: Path, lang: str, ocr=True):
-    """Text of a file. ocr=False when learning (too slow for the whole archive)."""
+    """Text of a file. ocr=False for --eval (too slow for many archived documents)."""
     ext = archive.ext_of(p.name)
     if ext == "pdf":
         text = pdf_text(p)
@@ -266,166 +154,111 @@ def extract(p: Path, lang: str, ocr=True):
         text = html.unescape(re.sub(r"<[^>]+>", " ", decode(p.read_bytes()[:500_000])))
     elif ext in LEGACY:
         if not ocr:
-            return ""        # when learning, ordnig's ODF/PDF copy provides the text
+            return ""        # for --eval, ordnig's ODF/PDF copy provides the text
         text = legacy_text(p)
     else:
         raise Unreadable(f"format .{ext or '(no extension)'} is not read")
     return re.sub(r"\s+", " ", text).strip()[:MAX_CHARS]
 
 
-# ----------------------------------------------------------------- Features
-TOKEN = re.compile(r"[^\W_]+")
+# ----------------------------------------------------------------- Deciding
+def describe(ans):
+    """The model's answer for reports: folder (confidence: reason) + copies."""
+    return f"{ans.folder} ({ans.confidence:.2f}: {ans.reason})" + \
+        (f" + copies {', '.join(ans.copies)}" if ans.copies else "")
 
-def tokens(text):
-    """Words of 3+ characters; numbers only with 5+ digits (customer/contract numbers, not amounts/dates)."""
+def decide(path: Path, cfg, model, lang, today, confidence):
+    """-> dict(target=folder relative to the archive or None, copies=[folders], source, reason, suggestion)."""
+    res = {"target": None, "copies": [], "source": "", "reason": "", "suggestion": ""}
+    try:
+        text = extract(path, lang)
+    except (Unreadable, OSError, subprocess.TimeoutExpired, ValueError) as e:
+        res["reason"] = f"not readable: {e}"; return res
+    if words(text) < MIN_WORDS:
+        res["reason"] = "no text found"; return res
+    try:
+        ans = model.ask(path.name, text)
+    except llm.LLMError as e:
+        res["reason"] = f"model: {e}"; return res
+    res["suggestion"] = describe(ans)
+    if ans.confidence < confidence:
+        res["reason"] = f"unsure (confidence {ans.confidence:.2f} < {confidence:.2f})"; return res
+    res["source"] = f"model {ans.confidence:.2f}: {ans.reason}"
+    try:                                     # a date in the file name counts too
+        res["target"], res["copies"] = cfg.place(ans.folder, ans.copies, path.name + " " + text, today)
+    except folders.NoYear as e:
+        res["reason"] = str(e)
+    return res
+
+
+# ----------------------------------------------------------------- Evaluating on the archive
+def examples(root: Path, cfg):
+    """[(folder path as in folders.yaml, [versions of one document, best text first])] for the
+    documents already filed in the described folders ({year}: every year folder below)."""
     out = []
-    for w in TOKEN.findall(unicodedata.normalize("NFKC", text).casefold()):
-        if w.isdigit():
-            if len(w) >= 5:
-                out.append(w)
-        elif 3 <= len(w) <= 40:
-            out.append(w)
+    for p in cfg.paths:
+        if YEAR in p:
+            base = root / p.split("/" + YEAR)[0]
+            dirs = sorted(d for d in base.iterdir() if d.is_dir() and YEAR_DIR.fullmatch(d.name))
+        else:
+            dirs = [root / p]
+        for d in dirs:
+            groups = defaultdict(list)
+            for n in sorted(os.listdir(d)):
+                if n.startswith(".") or archive.is_temp(n) or not (d / n).is_file() or (d / n).is_symlink():
+                    continue
+                groups[versions.document_of(n)].append(n)
+            for names in groups.values():
+                out.append((p, [d / n for n in sorted(names, key=lambda x: (versions.preference(x), x))]))
     return out
 
-# German month names: dates in German letters
-MONTHS = {"januar": 1, "jänner": 1, "jan": 1, "februar": 2, "feb": 2, "märz": 3, "maerz": 3, "mär": 3,
-          "april": 4, "apr": 4, "mai": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7, "august": 8, "aug": 8,
-          "september": 9, "sep": 9, "sept": 9, "oktober": 10, "okt": 10, "november": 11, "nov": 11,
-          "dezember": 12, "dez": 12}
-D_DOT = re.compile(r"(?<![\d.])(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})(?![\d.])")
-D_DOT2 = re.compile(r"(?<![\d.])(\d{2})\.(\d{2})\.(\d{2})(?![\d.])")
-D_ISO = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
-D_WORD = re.compile(r"(?<!\d)(\d{1,2})\.?\s+(" + "|".join(sorted(MONTHS, key=len, reverse=True)) +
-                    r")\.?\s+(\d{4})(?!\d)", re.I)
-
-def dates(text, today: date):
-    found = []
-    def add(y, m, d):
-        try:
-            dt = date(y, m, d)
-        except ValueError:
-            return
-        if 1950 <= y and dt <= today:
-            found.append(dt)
-    for d, m, y in D_DOT.findall(text):
-        add(int(y), int(m), int(d))
-    for d, m, y in D_DOT2.findall(text):
-        yy = int(y); add(2000 + yy if 2000 + yy <= today.year else 1900 + yy, int(m), int(d))
-    for y, m, d in D_ISO.findall(text):
-        add(int(y), int(m), int(d))
-    for d, mon, y in D_WORD.findall(text):
-        add(int(y), MONTHS[mon.casefold()], int(d))
-    return found
-
-def year_of(text, today: date, pattern=None):
-    """Year for filing: group 1 of the pattern, else the newest date up to today."""
-    if pattern is not None:
-        m = pattern.search(text)
-        if not m:
-            return None
-        g = m.group(1)
-        y = int(g) if g and g.isdigit() else None
-        return y if y and 1950 <= y <= today.year else None
-    ds = dates(text, today)
-    return max(ds).year if ds else None
-
-
-# ----------------------------------------------------------------- Learning from the archive
-def label_of(rel_dir: str):
-    """Folder relative to the archive -> class; year folders become {year}."""
-    return "/".join(YEAR if YEAR_DIR.fullmatch(part) else part for part in rel_dir.split("/"))
-
-def walk_archive(root: Path, inbox: Path, ignore):
-    """{(folder, document): [file names of its versions]} of all documents usable as examples.
-    Leaves out hidden folders (. # @), the ignore folders and loose files at the top."""
-    groups = defaultdict(list)
-    for d, _, filenames in archive.walk(root, inbox, ignore, hidden=False):
-        if d == root:
-            continue                                # loose files at the top: no class
-        for n in filenames:
-            if n.startswith(".") or archive.is_temp(n) or (d / n).is_symlink():
-                continue
-            groups[(str(d.relative_to(root)), versions.document_of(n))].append(n)
-    return groups
-
-class _Inline:
-    """Stand-in for the process pool with -j 1 (and in tests)."""
-    def __enter__(self): return self
-    def __exit__(self, *exc): return False
-    def map(self, fn, items, chunksize=1): return map(fn, items)
-
-def _extract_group(args):
-    """Versions of a document in order until one gives text -> {path: text}."""
-    paths, lang = args
-    out = {}
+def first_text(paths, lang):
+    """Text of the first version that has some (no OCR: ordnig's PDF/A copies carry it)."""
     for path in paths:
         try:
-            out[path] = extract(Path(path), lang, ocr=False)
+            text = extract(path, lang, ocr=False)
         except (Unreadable, OSError, subprocess.TimeoutExpired, ValueError):
-            out[path] = ""
-        if words(out[path]) >= MIN_WORDS:
+            continue
+        if words(text) >= MIN_WORDS:
+            return path, text
+    return None, ""
+
+def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
+    """Asks the model about filed documents as if they were new and compares with their folder."""
+    docs = examples(root, cfg)
+    rng.shuffle(docs)
+    asked, errors, no_text, seconds = [], Counter(), 0, 0.0
+    years = []                                             # (year folder right?, year found?)
+    for label, paths in docs:
+        if len(asked) + sum(errors.values()) >= sample:
             break
-    return out
-
-def learn(root: Path, inbox: Path, cfg, cache_path: Path, lang: str, jobs: int, changed_ok=False):
-    """Reads the archive (with cache) -> (documents [{rel, label, text}], number of documents)."""
-    cache = {}
-    if cache_path and cache_path.exists():
-        with gzip.open(cache_path, "rt", encoding="utf-8") as f:
-            cache = json.load(f)
-    groups = walk_archive(root, inbox, cfg["ignore"])
-    plan = []                                        # (folder, [(rel, sig)] in order of preference)
-    for (rel_dir, _), names in sorted(groups.items()):
-        # ordnig's PDF/A copy first (it has the OCR text), then the original
-        usable = sorted((n for n in names if versions.preference(n) < len(versions.PREFER)
-                         or archive.ext_of(n) in OOXML), key=lambda x: (versions.preference(x), x))
-        cands = []
-        for n in usable:
-            st = (root / rel_dir / n).stat()
-            cands.append((f"{rel_dir}/{n}", f"{st.st_size}:{st.st_mtime_ns}"))
-        if cands:
-            plan.append((rel_dir, cands))
-    if not changed_ok:
-        check_shrink(root, cache, [rel for _, cands in plan for rel, _ in cands])
-
-    def known(cands):
-        """Text from the cache if the order can be decided without reading again."""
-        for rel, sig in cands:
-            c = cache.get(rel)
-            if not c or c[0] != sig:
-                return None
-            if words(c[1]) >= MIN_WORDS:
-                return rel
-        return ""
-    pending = [cands for _, cands in plan if known(cands) is None]
-    if pending:
-        args = [([str(root / r) for r, _ in cands], lang) for cands in pending]
-        with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("fork")) if jobs > 1 else _Inline() as ex:
-            for i, (cands, texts) in enumerate(zip(pending, ex.map(_extract_group, args, chunksize=8)), 1):
-                sigs = dict(cands)
-                for path, text in texts.items():
-                    rel = str(Path(path).relative_to(root))
-                    cache[rel] = [sigs[rel], text]
-                if i % 50 == 0:
-                    progress(f"Reading archive … {i}/{len(pending)}")
-        progress_done()
-    docs, new_cache = [], {}
-    for rel_dir, cands in plan:
-        for rel, sig in cands:
-            if rel in cache and cache[rel][0] == sig:
-                new_cache[rel] = cache[rel]
-        rel = known(cands)
-        if rel:
-            docs.append({"rel": rel, "label": label_of(rel_dir), "text": Path(rel).stem + " " + cache[rel][1]})
-    if cache_path:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(".tmp")
-        with gzip.open(tmp, "wt", encoding="utf-8") as f:
-            json.dump(new_cache, f, ensure_ascii=False)
-        tmp.replace(cache_path)
-    return docs, len(groups)
+        path, text = first_text(paths, lang)
+        if path is None:
+            no_text += 1; continue
+        progress(f"Evaluating {len(asked) + sum(errors.values()) + 1}/{min(sample, len(docs))}: {path.name}")
+        if YEAR in label:
+            y = cfg.year(label, path.name + " " + text, today)
+            years.append((y is not None and str(y) in path.relative_to(root).parts, y is not None))
+        t0 = time.monotonic()
+        try:
+            ans = model.ask(path.name, text)
+        except llm.LLMError as e:
+            errors[str(e)[:80]] += 1; continue
+        finally:
+            seconds += time.monotonic() - t0
+        asked.append((label, ans))
+    progress_done()
+    n = len(asked) + sum(errors.values())
+    rows = []
+    for t in sorted({0.5, 0.6, 0.7, 0.8, 0.9, confidence}):
+        auto = [(label, a) for label, a in asked if a.confidence >= t]
+        rows.append((t, len(auto), sum(1 for label, a in auto if a.folder == label)))
+    confusions = Counter((label, a.folder) for label, a in asked if a.folder != label)
+    return {"n": n, "rows": rows, "confusions": confusions, "errors": errors, "no_text": no_text,
+            "seconds": seconds / n if n else 0, "years": years, "documents": len(docs)}
 
 
+# ----------------------------------------------------------------- Safety checks
 def check_mounts(root: Path):
     """An empty mount point is almost always a share that was not mounted on the host
     (docker -v then creates an empty folder)."""
@@ -433,121 +266,8 @@ def check_mounts(root: Path):
         if os.path.ismount(d) and not any(d.iterdir()):
             sys.exit(f"{d} is empty – is the share mounted on the host?")
 
-def check_shrink(root: Path, cache, current):
-    """Compares with the last run: if more than half of the known documents are gone from the
-    archive or a mounted share, something is more likely unmounted than deleted.
-    Without this stop the cache would drop what was learned (hours of reading/OCR)."""
-    mounts = {}
-    def area(rel):
-        top = rel.split("/", 1)[0]
-        if top not in mounts:
-            mounts[top] = top if os.path.ismount(root / top) else ""
-        return mounts[top]
-    before, now = Counter(map(area, cache)), Counter(map(area, current))
-    before[""], now[""] = len(cache), len(current)
-    for a in sorted(before):
-        before_n, now_n = before[a], now[a]
-        if before_n >= SHRINK_MIN and now_n < before_n * SHRINK_KEEP:
-            where = f"in {root / a}" if a else "in the archive"
-            sys.exit(f"{where} only {now_n} of {before_n} known documents are left – share not mounted?\n"
-                     f"If this is on purpose (archive reorganised), learn again with --archive-changed.")
 
-
-# ----------------------------------------------------------------- Similarity (k nearest neighbours)
-class Index:
-    def __init__(self, docs):
-        self.docs = docs
-        toks = [tokens(d["text"]) for d in docs]
-        df = Counter(t for ts in toks for t in set(ts))
-        n = len(docs)
-        self.idf = {t: math.log((n + 1) / c) for t, c in df.items() if c < n}   # in every document: worthless
-        self.postings = defaultdict(list)
-        for i, ts in enumerate(toks):
-            for t, w in self.vector(ts):
-                self.postings[t].append((i, w))
-
-    def vector(self, toks):
-        tf = Counter(t for t in toks if t in self.idf)
-        top = heapq.nlargest(TOP_TERMS, ((t, (1 + math.log(c)) * self.idf[t]) for t, c in tf.items()),
-                             key=lambda x: x[1])
-        norm = math.sqrt(sum(w * w for _, w in top)) or 1.0
-        return [(t, w / norm) for t, w in top]
-
-    def neighbors(self, toks, k, exclude=None):
-        scores = defaultdict(float)
-        for t, w in self.vector(toks):
-            for i, dw in self.postings.get(t, ()):
-                scores[i] += w * dw
-        scores.pop(exclude, None)
-        return heapq.nlargest(k, scores.items(), key=lambda x: x[1])
-
-    def classify(self, toks, k, exclude=None):
-        """-> (class, share of the votes, best similarity, most similar document) or None."""
-        nb = self.neighbors(toks, k, exclude)
-        if not nb:
-            return None
-        votes = defaultdict(float)
-        for i, s in nb:
-            votes[self.docs[i]["label"]] += s
-        label, score = max(votes.items(), key=lambda x: x[1])
-        best_i, best_s = max(((i, s) for i, s in nb if self.docs[i]["label"] == label), key=lambda x: x[1])
-        return label, score / sum(votes.values()), best_s, self.docs[best_i]["rel"]
-
-
-# ----------------------------------------------------------------- Deciding
-def match_rule(rules, text):
-    for r in rules:
-        if (not r["any"] or any(rx.search(text) for rx in r["any"])) \
-                and all(rx.search(text) for rx in r["all"]) and not any(rx.search(text) for rx in r["none"]):
-            return r
-    return None
-
-def decide(path: Path, root: Path, cfg, index, lang, today):
-    """-> dict(target=folder relative to the archive or None, copies=[folders], source, reason, suggestion)."""
-    res = {"target": None, "copies": [], "source": "", "reason": "", "suggestion": ""}
-    try:
-        text = path.name + " " + extract(path, lang)
-    except (Unreadable, OSError, subprocess.TimeoutExpired, ValueError) as e:
-        res["reason"] = f"not readable: {e}"; return res
-    rule = match_rule(cfg["rules"], text)
-    if rule:
-        label, year_rx = rule["target"], rule["year"] or cfg["year"].get(rule["target"])
-        res["source"] = f"rule {rule['name']}"
-    else:
-        if words(text) < MIN_WORDS:
-            res["reason"] = "no text found"; return res
-        if index is None:
-            res["reason"] = "no rule matches, archive without examples"; return res
-        th = cfg["thresholds"]
-        found = index.classify(tokens(text), th["k"])
-        if not found:
-            res["reason"] = "no similar documents"; return res
-        label, share, sim, near = found
-        res["suggestion"] = f"{label} ({share:.0%}, similarity {sim:.2f}: {near})"
-        if share < th["share"] or sim < th["similarity"]:
-            res["reason"] = "unsure"; return res
-        res["source"] = f"similar {share:.0%} / {sim:.2f}"
-        year_rx = cfg["year"].get(label)
-    if YEAR in label:
-        y = year_of(text, today, year_rx)
-        if y is None:
-            res["reason"] = f"no year found for {label}"; res["suggestion"] = res["suggestion"] or label
-            return res
-        label = label.replace(YEAR, str(y))
-    if rule:
-        # Copies: year from copy_year, else the newest date (not the [year] pattern of the folder:
-        # that describes letters *in* that folder, not the copied ones)
-        for k in rule["copy"]:
-            if YEAR in k:
-                y = year_of(text, today, rule["copy_year"])
-                if y is None:
-                    res["reason"] = f"no year found for the copy to {k}"; res["suggestion"] = label
-                    return res
-                k = k.replace(YEAR, str(y))
-            res["copies"].append(k)
-    res["target"] = label
-    return res
-
+# ----------------------------------------------------------------- Moving safely
 def sha256(p: Path):
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -662,46 +382,39 @@ def inbox_files(inbox: Path):
     return sorted(p for p in inbox.iterdir()
                   if p.is_file() and not p.name.startswith((".", "~$", "_")) and not p.is_symlink())
 
-def evaluate(index, cfg, sample, today, rng):
-    """Sort every document of the archive as if it arrived new (without itself)."""
-    docs = index.docs
-    ids = list(range(len(docs)))
-    if len(ids) > sample:
-        ids = rng.sample(ids, sample)
-    preds = []
-    k = cfg["thresholds"]["k"]
-    for n, i in enumerate(ids, 1):
-        found = index.classify(tokens(docs[i]["text"]), k, exclude=i)
-        preds.append((i, found))
-        if n % 100 == 0:
-            progress(f"Evaluating … {n}/{len(ids)}")
-    progress_done()
-    rows = []
-    for share in (0.5, 0.6, 0.7, 0.8, 0.9):
-        auto = [(i, f) for i, f in preds if f and f[1] >= share and f[2] >= cfg["thresholds"]["similarity"]]
-        right = sum(1 for i, f in auto if f[0] == docs[i]["label"])
-        rows.append((share, len(auto), right))
-    confusions = Counter((docs[i]["label"], f[0]) for i, f in preds if f and f[0] != docs[i]["label"])
-    years = [(docs[i], year_of(docs[i]["text"], today, cfg["year"].get(docs[i]["label"])))
-             for i in ids if YEAR in docs[i]["label"]]
-    year_ok = sum(1 for d, y in years if y is not None and str(y) in d["rel"].split("/"))
-    year_none = sum(1 for _, y in years if y is None)
-    return len(ids), rows, confusions, (len(years), year_ok, year_none)
-
-def main():
+def options():
+    d = llm.DEFAULTS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path)
     ap.add_argument("--inbox", type=Path, default=None,
                     help="inbox folder (default <archive>/Inbox)")
     ap.add_argument("--apply", action="store_true", help="really file (otherwise preview)")
     ap.add_argument("--eval", action="store_true", help="measure accuracy on the archive")
-    ap.add_argument("--sample", type=int, default=2000, help="documents for --eval (default 2000)")
+    ap.add_argument("--sample", type=int, default=300, help="documents for --eval (default 300)")
     ap.add_argument("--lang", default=migrate.DEFAULT_LANG, help="Tesseract languages (default deu+eng)")
-    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="parallel readers")
     ap.add_argument("--report", type=Path, default=None, help="write a Markdown report")
-    ap.add_argument("--archive-changed", action="store_true",
-                    help="many documents are gone on purpose (archive reorganised): learn anyway")
+    ap.add_argument("--ollama-url", default=os.environ.get("ORDNIG_OLLAMA_URL") or llm.URL,
+                    help=f"Ollama server (env ORDNIG_OLLAMA_URL, default {llm.URL})")
+    ap.add_argument("--model", default=os.environ.get("ORDNIG_MODEL") or llm.MODEL,
+                    help=f"model (env ORDNIG_MODEL, default {llm.MODEL})")
+    ap.add_argument("--confidence", type=float, default=d["confidence"],
+                    help=f"file only from this confidence on, else review (default {d['confidence']})")
+    ap.add_argument("--chars", type=int, default=d["chars"],
+                    help=f"characters of the document the model reads (default {d['chars']})")
+    ap.add_argument("--timeout", type=int, default=d["timeout"],
+                    help=f"seconds per document (default {d['timeout']})")
+    ap.add_argument("--num-ctx", type=int, default=d["num_ctx"],
+                    help=f"context of the model in tokens (default {d['num_ctx']})")
     args = ap.parse_args()
+    if not 0 <= args.confidence <= 1:
+        ap.error("--confidence: number between 0 and 1 expected")
+    for name, low in (("chars", 100), ("timeout", 1), ("num_ctx", 512), ("sample", 1)):
+        if getattr(args, name) < low:
+            ap.error(f"--{name.replace('_', '-')}: at least {low}")
+    return args
+
+def main():
+    args = options()
     root = args.root.resolve()
     if not root.is_dir():
         sys.exit(f"Archive missing: {root}")
@@ -711,47 +424,62 @@ def main():
     missing = [t for t in ("gs", "tesseract", "soffice") if not shutil.which(t)]
     if missing:
         sys.exit(f"Missing tools: {', '.join(missing)}")
-    ostate.open()                    # also in preview: it keeps what was learned (texts)
-    cfg_path = ostate.rules
-    cfg = load_config(cfg_path, root)
-    review = cfg["review"]
+    ostate.open()                    # also in preview: one run at a time, format checked
+    cfg = folders.load(ostate.folders, root)
+    review = cfg.review
     today = date.today()
     t0 = time.monotonic()
+    model = llm.Model(args.ollama_url, args.model, cfg, chars=args.chars, timeout=args.timeout,
+                      num_ctx=args.num_ctx)
+    about = [("Folders (folders.yaml)", len(cfg.paths)), ("  with copy_when", len(cfg.copy_paths)),
+             ("Model", args.model), ("Confidence from", f"{args.confidence:.2f}")]
+    notes = [f"Folders: {ostate.folders}", f"Ollama: {args.ollama_url}"]
 
-    progress("Reading archive …")
-    docs, n_groups = learn(root, inbox, cfg, ostate.texts, args.lang, args.jobs, args.archive_changed)
-    index = Index(docs) if docs else None
-    labels = Counter(d["label"] for d in docs)
-    learned = [("Examples from the archive", len(docs)), ("Folders (classes)", len(labels)),
-               ("Without text (photos, scans before ordnig run …)", n_groups - len(docs)), ("Rules", len(cfg["rules"]))]
-    cfg_note = f"Rules: {cfg_path}" if cfg_path.exists() else f"No rules ({cfg_path} missing)"
+    def prepare():
+        progress(f"Loading {args.model} …")
+        try:
+            model.prepare()
+        except llm.LLMError as e:
+            sys.exit(f"Ollama: {e}")
+        progress_done()
 
     if args.eval:
-        if not index:
-            sys.exit("No documents with text in the archive – `ordnig run` first?")
-        n, rows, conf, (ny, yok, ynone) = evaluate(index, cfg, args.sample, today, random.Random(1))
-        table = learned + [None, ("Checked (sample)", n)]
-        for share, auto, right in rows:
-            mark = " ←" if share == cfg["thresholds"]["share"] else ""
-            table.append((f"Share ≥ {share:.0%}: automatic / of these right{mark}",
+        prepare()
+        ev = evaluate(model, root, cfg, args.sample, args.lang, today, random.Random(1), args.confidence)
+        if not ev["n"]:
+            sys.exit("No documents with text in the described folders – `ordnig run` first?")
+        n = ev["n"]
+        table = about + [None, ("Checked (sample)", n), ("  without answer", sum(ev["errors"].values())),
+                         ("Seconds per document", f"{ev['seconds']:.1f}")]
+        for t, auto, right in ev["rows"]:
+            mark = " ←" if t == args.confidence else ""
+            table.append((f"Confidence ≥ {t:.2f}: automatic / of these right{mark}",
                           f"{auto / n:.0%} / {right / auto:.1%}" if auto else "0% / –"))
-        if ny:
-            table += [None, (f"Year right ({ny} in year folders)", f"{yok / ny:.1%}"),
-                      ("  no year found", ynone)]
+        if ev["years"]:
+            ny = len(ev["years"])
+            table += [None, (f"Year right ({ny} in year folders)", f"{sum(ok for ok, _ in ev['years']) / ny:.1%}"),
+                      ("  no year found", sum(1 for _, found in ev["years"] if not found))]
         sec = ["", "## Most frequent confusions", "", "| right | suggested | count |", "|---|---|---:|"]
-        sec += [f"| {a} | {b} | {c} |" for (a, b), c in conf.most_common(20)]
-        notes = [cfg_note, f"Run time {report.duration(time.monotonic() - t0)}"]
-        write_eval(args.report, root, table, notes, sec, labels)
+        sec += [f"| {a} | {b} | {c} |" for (a, b), c in ev["confusions"].most_common(20)]
+        if ev["errors"]:
+            sec += ["", "## Without answer", "", "| reason | count |", "|---|---:|"]
+            sec += [f"| {r} | {c} |" for r, c in ev["errors"].most_common()]
+        notes += [f"Documents in the described folders: {ev['documents']} (without text skipped: {ev['no_text']})",
+                  "Copies (copy_when) are not measured: the archive does not say which were intended.",
+                  f"Run time {report.duration(time.monotonic() - t0)}"]
+        write_eval(args.report, root, table, notes, sec)
         report.console_table("Inbox: evaluation", table, notes + [f"Details: {args.report}" if args.report else ""])
         return state.OK
 
     if args.apply:
         ostate.check_sort_log()                               # before the first move
     files = inbox_files(inbox)
+    if files:                        # no model load for an empty inbox (timer runs)
+        prepare()
     results = []
     for i, f in enumerate(files, 1):
         progress(f"Sorting {i}/{len(files)}: {f.name}")
-        results.append({**decide(f, root, cfg, index, args.lang, today), "file": f})
+        results.append({**decide(f, cfg, model, args.lang, today, args.confidence), "file": f})
     progress_done()
     counts = file_all(results, root, inbox, review, args.apply)
 
@@ -771,8 +499,9 @@ def main():
     verb = "filed" if args.apply else "would be filed"
     table = [("In the inbox", len(files)), (f"  {verb}", counts["filed"]),
              ("    of these also copied", counts["copied"]), (f"  to {review}", counts["review"])] + \
-            ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + learned
-    notes = [cfg_note, "" if args.apply else "Preview – nothing moved. To file: ordnig sort --apply"]
+            ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + about
+    notes += ["" if args.apply else "Preview – nothing moved. To file: ordnig sort --apply",
+              f"Run time {report.duration(time.monotonic() - t0)}"]
     write_sort_report(args.report, root, inbox, results, table, notes, args.apply)
     report.console_table("Inbox" + ("" if args.apply else " (preview)"), table,
                           notes + [f"Details: {args.report}" if args.report else ""])
@@ -805,13 +534,10 @@ def write_sort_report(path, root, inbox, results, table, notes, applied):
     title = "Inbox sorted" if applied else "Inbox (preview)"
     report.write_markdown(path, title, inbox, report.tree(root.name, tree), table, notes)
 
-def write_eval(path, root, table, notes, sections, labels):
+def write_eval(path, root, table, notes, sections):
     if not path:
         return
-    sections = list(sections) + ["", "## Examples per folder", "", "| Folder | Examples |", "|---|---:|"] + \
-        [f"| {l} | {c} |" for l, c in sorted(labels.items())]
     report.write_markdown(path, "Inbox: evaluation", root, [f"{root.name}/  —  see the tables below"], table, notes, sections)
-
 
 if __name__ == "__main__":
     state.run(main)

@@ -195,26 +195,26 @@ class Logs(unittest.TestCase):
         self.st.dir.mkdir()
         self.st.run_log.write_text("source,action,target,status,pdfa,note,time\n/a.doc,pdfa,/a.pdf,ok,2u,x,t\n")
         self.st.sort_log.write_text("time,file,status,to,copies,source,reason\n")
-        for read in (self.st.converted, self.st.done_and_generated, self.st.rule_copies, self.st.check_sort_log):
+        for read in (self.st.converted, self.st.done_and_generated, self.st.sort_copies, self.st.check_sort_log):
             with self.assertRaises(SystemExit) as e:
                 read()
             self.assertEqual(e.exception.code, state.SETUP, read.__name__)
 
-    def test_sort_log_and_rule_copies(self):
+    def test_sort_log_and_sort_copies(self):
         self.st.open()
         self.st.check_sort_log()                                        # no log yet: fine
         rows = [dict(time="t1", file="a.pdf", status="filed", to="Bank/a.pdf", copies=["Tax/a.pdf", "X/a.pdf"],
-                     source="rule", reason="", sha256="ab"),
+                     source="model 0.90: x", reason="", sha256="ab"),
                 dict(time="t1", file="b.pdf", status="review", to="_Review/b.pdf", copies=[], source="",
                      reason="unsure", sha256="")]
         self.st.append_sort(rows[:1]); self.st.append_sort(rows[1:])
         lines = self.st.sort_log.read_text().splitlines()
         self.assertEqual((lines[0], len(lines)), (",".join(state.SORT_FIELDS), 3))
         self.assertIn("Tax/a.pdf | X/a.pdf", lines[1])
-        self.assertEqual(self.st.rule_copies(), {"ab": 3})
+        self.assertEqual(self.st.sort_copies(), {"ab": 3})
 
     def test_nothing_there_yet(self):
-        self.assertEqual((self.st.run_rows(), self.st.converted(), self.st.rule_copies()), ([], {}, {}))
+        self.assertEqual((self.st.run_rows(), self.st.converted(), self.st.sort_copies()), ([], {}, {}))
         self.assertFalse(self.st.dir.exists())                          # readers create nothing
 
 

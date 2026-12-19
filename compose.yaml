@@ -1,0 +1,52 @@
+# ordnig with a local language model for `sort` (Ollama, CPU is enough).
+#
+#   docker compose run --rm ordnig sort            # preview
+#   docker compose run --rm ordnig sort --apply    # file
+#   docker compose run --rm ordnig run             # any other ordnig command
+#
+# Settings in a .env file next to this one (or the environment):
+#   ORDNIG_ARCHIVE=/path/to/archive    required
+#   ORDNIG_USER=1000:1000              required: owner of the archive files, $(id -u):$(id -g)
+#   ORDNIG_REPORT=./report             reports (default ./report)
+#   ORDNIG_MODEL=qwen3:4b              model (alternatives: llama3.2:3b, gemma3:4b)
+#   ORDNIG_VERSION=latest              image version, better pinned
+# More mounts below /archive (archive on several shares): compose.override.yaml.
+# The first start pulls the model once (about 2.5 GB) into the volume `ollama`.
+services:
+  ollama:
+    image: ollama/ollama:0.40.19
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+    # no published port: only ordnig talks to it
+
+  model:              # pulls the model once; later starts find it and are done in seconds
+    image: ollama/ollama:0.40.19
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    command: ["pull", "${ORDNIG_MODEL:-qwen3:4b}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  ordnig:
+    image: ghcr.io/tiliavir/ordnig:${ORDNIG_VERSION:-latest}
+    profiles: ["cli"]  # not started by `up`; `docker compose run ordnig …` starts it
+    user: "${ORDNIG_USER:?set ORDNIG_USER to the owner of the archive, e.g. 1000:1000}"
+    environment:
+      ORDNIG_OLLAMA_URL: http://ollama:11434
+      ORDNIG_MODEL: ${ORDNIG_MODEL:-qwen3:4b}
+    volumes:
+      - ${ORDNIG_ARCHIVE:?set ORDNIG_ARCHIVE to the archive folder}:/archive
+      - ${ORDNIG_REPORT:-./report}:/report
+    depends_on:
+      model:
+        condition: service_completed_successfully
+
+volumes:
+  ollama:
