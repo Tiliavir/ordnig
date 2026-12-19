@@ -451,7 +451,7 @@ def main():
                 r.update(status="error", note=f"no usable answer: {e}")
             if gpu is None and r["status"] == "described":
                 gpu = client.gpu_share()
-                if gpu is not None and gpu < 0.99:
+                if gpu is not None and 0 < gpu < 0.99:      # split between GPU and CPU; 0 = CPU only, fine
                     print(f"\nWarning: only {gpu:.0%} of {args.model} is on the GPU, the rest runs on the CPU "
                           f"(slow). Try --num-ctx 4096.", file=sys.stderr)
         counts[r["status"]] += 1
@@ -465,7 +465,7 @@ def main():
             ("In this run", len(todo))]
     rows += [(f"  {k}", counts[k]) for k in (*STATUSES, "already done (kept)") if counts[k]]
     rows += [None, ("Sort prompt with this draft (tokens)", f"~{need} of {args.num_ctx}" if need else "?")]
-    notes = [f"Model {args.model} at {args.ollama_url}" + (f", {gpu:.0%} on the GPU" if gpu is not None else ""),
+    notes = [f"Model {args.model} at {args.ollama_url}" + (f", {gpu:.0%} on the GPU" if gpu else ", on the CPU" if gpu == 0 else ""),
              f"Draft: {out}", f"Run time {report.duration(time.monotonic() - t0)}"]
     if need and need > args.num_ctx:
         notes.append(f"Too long for sort's --num-ctx {args.num_ctx}: shorten descriptions or raise --num-ctx for sort.")

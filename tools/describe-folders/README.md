@@ -24,31 +24,40 @@ complete folder list. Folders with fewer documents with text than `--min-docs` (
 description. **Document texts go only to the Ollama URL you give**; run Ollama on the same
 machine.
 
-## 1. Ollama with an Nvidia GPU (Bazzite, podman)
+## 1. Ollama (podman)
 
-Written for a GTX 1080 Ti (Pascal, 11 GB); not yet run on that hardware. `qwen3:4b` (about
-2.5 GB) fits easily; on a CPU it works too, only slower. Pascal needs the Nvidia **580**
-driver branch (the last one for GTX 10) and Bazzite's Nvidia image for GTX 9/10, not the
-`-open` one. Ollama still ships a CUDA 12 runner for compute capability 6.1.
+`qwen3:4b` (about 2.5 GB, 4 GB RAM) runs on the CPU; a GPU only makes it faster. Ollama
+listens only on this machine (127.0.0.1), the models live in a volume that survives the
+container.
 
 ```sh
-nvidia-smi                               # GTX 1080 Ti, driver 580.x
-nvidia-ctk cdi list                      # must list nvidia.com/gpu=all
-# if not: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-
-# Ollama: only on this machine (127.0.0.1), models in a volume that survives the container
-podman run -d --name ollama --device nvidia.com/gpu=all --security-opt label=disable \
-  -p 127.0.0.1:11434:11434 -v ollama-models:/root/.ollama \
+podman run -d --name ollama -p 127.0.0.1:11434:11434 -v ollama-models:/root/.ollama \
   docker.io/ollama/ollama:0.40.22
 podman exec ollama ollama pull qwen3:4b
 
-podman exec ollama ollama run qwen3:4b 'Sag Hallo.' --verbose
-podman exec ollama ollama ps             # PROCESSOR: 100% GPU
+podman exec ollama ollama run qwen3:4b 'Sag Hallo.' --verbose   # eval rate: tokens per second
+podman exec ollama ollama ps             # PROCESSOR: 100% CPU
 ```
 
-The tool warns when less than the whole model is on the GPU. If the logs
-(`podman logs ollama 2>&1 | grep -iE 'compute|gpu'`) show no GPU at all, check the driver and
-CDI steps above.
+On a CPU every question takes a few seconds, and there are `--samples` + 1 per folder (facts
+of each document read, then the line). Time `run --only` on a few folders first; with many
+folders `--samples 4` halves the run. Interrupting costs nothing: start it again.
+
+### With an Nvidia GPU (optional)
+
+Only where `nvidia-smi` shows a card and `nvidia-ctk cdi list` lists `nvidia.com/gpu=all`
+(if not: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`). Start Ollama with
+the GPU instead:
+
+```sh
+podman run -d --name ollama --device nvidia.com/gpu=all --security-opt label=disable \
+  -p 127.0.0.1:11434:11434 -v ollama-models:/root/.ollama \
+  docker.io/ollama/ollama:0.40.22
+```
+
+`ollama ps` then shows `100% GPU`. The tool warns when the model is split between GPU and CPU.
+Pascal cards (GTX 10) need the Nvidia **580** driver branch (Bazzite: the image for GTX 9/10,
+not `-open`); Ollama still ships a CUDA 12 runner for compute capability 6.1.
 
 ## 2. Build
 

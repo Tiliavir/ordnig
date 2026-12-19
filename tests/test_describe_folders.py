@@ -166,6 +166,17 @@ class Describe(Tmp):
         self.assertEqual(self.entries()["A"]["description"], 'Bank: "Auszüge" # nicht kommentiert')
 
 
+    def test_cpu_only_is_no_warning_split_is(self):
+        self.archive()
+        cpu = FakeOllama(); cpu.gpu_share = lambda: 0.0
+        self.run_tool(fake=cpu)
+        self.assertNotIn("Warning", self.err)
+        self.assertIn("on the CPU", self.out)
+        split = FakeOllama(); split.gpu_share = lambda: 0.5
+        self.run_tool("--again", fake=split)
+        self.assertIn("only 50% of qwen3:4b is on the GPU", self.err)
+
+
 class Rerun(Tmp):
     def test_continues_and_reuses_facts(self):
         self.archive()
