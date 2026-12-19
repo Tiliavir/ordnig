@@ -14,7 +14,7 @@
 # The first start pulls the model once (about 2.5 GB) into the volume `ollama`.
 services:
   ollama:
-    image: ollama/ollama:0.40.19
+    image: ollama/ollama:0.40.22
     volumes:
       - ollama:/root/.ollama
     healthcheck:
@@ -26,7 +26,7 @@ services:
     # no published port: only ordnig talks to it
 
   model:              # pulls the model once; later starts find it and are done in seconds
-    image: ollama/ollama:0.40.19
+    image: ollama/ollama:0.40.22
     environment:
       OLLAMA_HOST: http://ollama:11434
     command: ["pull", "${ORDNIG_MODEL:-qwen3:4b}"]
