@@ -3,7 +3,7 @@
 sort.py – files incoming mail from the inbox into the archive.
 
 For every file in the inbox (<archive>/Inbox or --inbox), one after the other:
-  1. Read the text: PDF (no text: OCR), image (OCR), Office/ODF, e-mail (.eml), text.
+  1. Read the text (text.py): PDF (no text: OCR), image (OCR), Office/ODF, e-mail (.eml), text.
   2. A local language model (Ollama, see llm.py) gets the file name, the start of the text and
      the folders described in <inbox>/.ordnig/folders.toml; it picks one folder and the copy
      folders whose copy_when condition the document matches (e.g. the tax year).
@@ -26,11 +26,9 @@ Usage:
   python3 sort.py /archive --apply              # file
   python3 sort.py /archive --eval               # measure accuracy on the archive
 """
-import argparse, csv, email, hashlib, html, importlib.util, os, random, re, shutil, subprocess, sys, \
-    tempfile, time, zipfile
+import argparse, csv, hashlib, importlib.util, os, random, re, shutil, sys, time
 from collections import Counter, defaultdict
 from datetime import date
-from email import policy
 from pathlib import Path
 
 def _load(name):
@@ -38,127 +36,12 @@ def _load(name):
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     return mod
 state, archive, versions, report = _load("state"), _load("archive"), _load("versions"), _load("report")
-folders, llm = _load("folders"), _load("llm")
-migrate = _load("migrate")             # LibreOffice for legacy office files
+folders, llm, text = _load("folders"), _load("llm"), _load("text")
+migrate = _load("migrate")             # only for the default OCR languages
 progress, progress_done = report.progress, report.progress_done
 
 YEAR_DIR = re.compile(r"(19|20)\d\d")
 YEAR = folders.YEAR
-MIN_WORDS = 8            # fewer words: no usable text
-MAX_CHARS = 8000         # read per document (letterhead, subject, first pages); the model gets --chars
-PAGES = 3                # pages read from PDFs
-
-IMAGES = versions.IMAGES
-PLAIN = {"txt", "md", "csv", "tsv", "xml", "json"}
-HTML_EXT = {"html", "htm"}
-ODF_EXT = set(versions.ODF)
-OOXML = {"docx": ("word/document.xml",), "docm": ("word/document.xml",),
-         "xlsx": ("xl/sharedStrings.xml",), "xlsm": ("xl/sharedStrings.xml",),
-         "pptx": ("ppt/slides/",)}
-LEGACY = set(versions.ODF_FOR) - set(OOXML)         # doc, xls, rtf, wpd … -> LibreOffice
-
-
-class Unreadable(Exception):
-    """File cannot be read; the reason is in the message."""
-
-
-# ----------------------------------------------------------------- Reading text
-def _run(cmd, timeout=600):
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
-    if r.returncode != 0:
-        raise Unreadable(f"{cmd[0]}: {(r.stderr or r.stdout).strip()[-200:] or f'code {r.returncode}'}")
-    return r.stdout
-
-def words(text):
-    return len(re.findall(r"[^\W\d_]{2,}", text))
-
-def pdf_text(p: Path):
-    return _run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=txtwrite",
-                 "-dFirstPage=1", f"-dLastPage={PAGES}", "-o", "-", str(p)])
-
-def ocr_pdf(p: Path, lang: str):
-    with tempfile.TemporaryDirectory(prefix="sort_") as td:
-        _run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=pnggray", "-r300",
-              "-dFirstPage=1", f"-dLastPage={PAGES}", "-o", f"{td}/s%03d.png", str(p)])
-        return "\n".join(ocr_image(f, lang) for f in sorted(Path(td).glob("s*.png")))
-
-def ocr_image(p: Path, lang: str):
-    return _run(["tesseract", str(p), "stdout", "-l", lang, "--psm", "3"], timeout=900)
-
-def xml_text(data: bytes):
-    t = re.sub(rb"<(text:p|text:h|w:p|a:p|table:table-row)\b", rb"\n<\1", data)
-    t = re.sub(rb"<[^>]+>", b" ", t)
-    return html.unescape(t.decode("utf-8", "replace"))
-
-def zip_text(p: Path, ext: str):
-    try:
-        with zipfile.ZipFile(p) as z:
-            if ext in ODF_EXT:
-                names = ["content.xml"]
-            else:
-                pre = OOXML[ext]
-                names = sorted(n for n in z.namelist() if n.startswith(pre[0]) and n.endswith(".xml")) \
-                    if pre[0].endswith("/") else list(pre)
-            return "\n".join(xml_text(z.read(n)) for n in names)
-    except (zipfile.BadZipFile, KeyError) as e:
-        raise Unreadable(f"broken .{ext} file: {e}")
-
-def flat_odf_text(p: Path):
-    return xml_text(p.read_bytes())
-
-def decode(data: bytes):
-    for enc in ("utf-8", "cp1252"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            pass
-    return data.decode("latin-1")
-
-def eml_text(p: Path):
-    msg = email.message_from_bytes(p.read_bytes(), policy=policy.default)
-    head = f"{msg.get('subject', '')}\n{msg.get('from', '')}\n{msg.get('date', '')}"
-    body = msg.get_body(preferencelist=("plain", "html"))
-    text = body.get_content() if body else ""
-    if body and body.get_content_type() == "text/html":
-        text = html.unescape(re.sub(r"<[^>]+>", " ", text))
-    return head + "\n" + text
-
-def legacy_text(p: Path):
-    with tempfile.TemporaryDirectory(prefix="sort_") as td:
-        try:
-            pdf = migrate.soffice(p, "pdf", Path(td), Path(td) / "profile")
-        except RuntimeError as e:
-            raise Unreadable(str(e))
-        return pdf_text(pdf)
-
-def extract(p: Path, lang: str, ocr=True):
-    """Text of a file. ocr=False for --eval (too slow for many archived documents)."""
-    ext = archive.ext_of(p.name)
-    if ext == "pdf":
-        text = pdf_text(p)
-        if words(text) < MIN_WORDS and ocr:
-            text = ocr_pdf(p, lang)
-    elif ext in IMAGES:
-        if not ocr:
-            return ""
-        text = ocr_image(p, lang)
-    elif ext in ODF_EXT:
-        text = flat_odf_text(p) if ext.startswith("f") else zip_text(p, ext)
-    elif ext in OOXML:
-        text = zip_text(p, ext)
-    elif ext == "eml":
-        text = eml_text(p)
-    elif ext in PLAIN:
-        text = decode(p.read_bytes()[:200_000])
-    elif ext in HTML_EXT:
-        text = html.unescape(re.sub(r"<[^>]+>", " ", decode(p.read_bytes()[:500_000])))
-    elif ext in LEGACY:
-        if not ocr:
-            return ""        # for --eval, ordnig's ODF/PDF copy provides the text
-        text = legacy_text(p)
-    else:
-        raise Unreadable(f"format .{ext or '(no extension)'} is not read")
-    return re.sub(r"\s+", " ", text).strip()[:MAX_CHARS]
 
 
 # ----------------------------------------------------------------- Deciding
@@ -171,13 +54,13 @@ def decide(path: Path, cfg, model, lang, today, confidence):
     """-> dict(target=folder relative to the archive or None, copies=[folders], source, reason, suggestion)."""
     res = {"target": None, "copies": [], "source": "", "reason": "", "suggestion": ""}
     try:
-        text = extract(path, lang)
-    except (Unreadable, OSError, subprocess.TimeoutExpired, ValueError) as e:
+        content = text.read(path, lang)
+    except text.NoText as e:
+        res["reason"] = str(e); return res
+    except text.Unreadable as e:
         res["reason"] = f"not readable: {e}"; return res
-    if words(text) < MIN_WORDS:
-        res["reason"] = "no text found"; return res
     try:
-        ans = model.ask(path.name, text)
+        ans = model.ask(path.name, content)
     except llm.LLMError as e:
         res["reason"] = f"model: {e}"; return res
     res["suggestion"] = describe(ans)
@@ -185,7 +68,7 @@ def decide(path: Path, cfg, model, lang, today, confidence):
         res["reason"] = f"unsure (confidence {ans.confidence:.2f} < {confidence:.2f})"; return res
     res["source"] = f"model {ans.confidence:.2f}: {ans.reason}"
     try:                                     # a date in the file name counts too
-        res["target"], res["copies"] = cfg.place(ans.folder, ans.copies, path.name + " " + text, today)
+        res["target"], res["copies"] = cfg.place(ans.folder, ans.copies, path.name + " " + content, today)
     except folders.NoYear as e:
         res["reason"] = str(e)
     return res
@@ -212,17 +95,6 @@ def examples(root: Path, cfg):
                 out.append((p, [d / n for n in sorted(names, key=lambda x: (versions.preference(x), x))]))
     return out
 
-def first_text(paths, lang):
-    """Text of the first version that has some (no OCR: ordnig's PDF/A copies carry it)."""
-    for path in paths:
-        try:
-            text = extract(path, lang, ocr=False)
-        except (Unreadable, OSError, subprocess.TimeoutExpired, ValueError):
-            continue
-        if words(text) >= MIN_WORDS:
-            return path, text
-    return None, ""
-
 def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
     """Asks the model about filed documents as if they were new and compares with their folder."""
     docs = examples(root, cfg)
@@ -232,16 +104,16 @@ def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
     for label, paths in docs:
         if len(asked) + sum(errors.values()) >= sample:
             break
-        path, text = first_text(paths, lang)
+        path, content = text.best(paths, lang)
         if path is None:
             no_text += 1; continue
         progress(f"Evaluating {len(asked) + sum(errors.values()) + 1}/{min(sample, len(docs))}: {path.name}")
         if YEAR in label:
-            y = cfg.year(label, path.name + " " + text, today)
+            y = cfg.year(label, path.name + " " + content, today)
             years.append((y is not None and str(y) in path.relative_to(root).parts, y is not None))
         t0 = time.monotonic()
         try:
-            ans = model.ask(path.name, text)
+            ans = model.ask(path.name, content)
         except llm.LLMError as e:
             errors[str(e)[:80]] += 1; continue
         finally:

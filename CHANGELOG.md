@@ -4,6 +4,15 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
+## [0.11.1] - 2026-12-19
+
+### Changed
+
+- Reading the text of documents for `sort` lives in its own module, `text.py` (`read`, `best`),
+  tested per format (plain text, HTML, e-mail, ODF, flat ODF, OOXML, PDF). No change in
+  behaviour; a reader failing in an unexpected way (e.g. an unknown e-mail charset) now sends
+  the file to the review folder with the reason instead of stopping the run.
+
 ## [0.11.0] - 2026-12-19
 
 ### Changed
