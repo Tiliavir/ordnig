@@ -26,7 +26,7 @@ Document texts go only to the Ollama URL you give.
 Exit codes: 0 done · 1 some folders failed · 2 setup (archive, inbox, Ollama, model, broken folders.toml) ·
 3 another ordnig run holds the lock.
 """
-import argparse, fnmatch, importlib.util, json, os, random, sys, time, tomllib, types
+import argparse, fnmatch, importlib.util, json, os, random, re, sys, time, tomllib, types
 from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
@@ -52,6 +52,7 @@ DRAFT = "folders.draft.toml"
 CACHE = "describe-folders.json"
 YEAR = folders.YEAR
 STATUSES = ("described", "too_few", "empty", "error")
+RESULTS = 2                     # format of the folder results in the cache; older ones are redone
 MAX_WORDS = 20                  # description longer than this: flagged in the draft
 MAX_NEIGHBOURS = 20
 
@@ -59,8 +60,7 @@ FACT_SCHEMA = {"type": "object",
                "properties": {"kind": {"type": "string"}, "issuer": {"type": "string"},
                               "subject": {"type": "string"}},
                "required": ["kind", "issuer", "subject"]}
-DESC_SCHEMA = {"type": "object", "properties": {"description": {"type": "string"}},
-               "required": ["description"]}
+DESC_SCHEMA = {"type": "object", "properties": {"line": {"type": "string"}}, "required": ["line"]}
 
 FACT_SYSTEM = """You read the start of one document from a personal archive and name three facts, \
 each in 1–4 words, in {language}:
@@ -69,11 +69,23 @@ each in 1–4 words, in {language}:
 - subject: what it is about (e.g. Girokonto, Hausrat, Auto, Einkommensteuer)
 No amounts, dates, numbers or names of private persons. Answer with JSON only."""
 
-DESC_SYSTEM = """You write one line for a folder of a personal archive. A filing program will later \
-read only this line to decide whether a new letter belongs in the folder, so name the kinds of \
-documents and the issuer or subject they share, in the words the letters use. \
-Use only the facts given; do not invent. At most {words} words, in {language}, no full stop at \
-the end. No amounts, dates, numbers or names of private persons. Answer with JSON only."""
+DESC_SYSTEM = """You get facts about the documents in one folder (kind · issuer · subject). \
+Answer with the line a filing program will read for this folder: the kinds of documents and the \
+issuer or subject they share, at most {words} words, in {language}, no full stop. \
+No amounts, dates, numbers or names of private persons. Answer with JSON only: {{"line": "..."}}"""
+
+# A small model answers better after an example than after more rules: without one, qwen3:4b
+# repeated the instructions instead of answering.
+DESC_EXAMPLES = (
+    ("Folder: documents/Bank/Girokonto/{year}\nFacts:\n- Kontoauszug · Beispielbank AG · Girokonto (5×)\n"
+     "- Kontoauszug · Beispielbank AG · Kreditkarte\n- Mitteilung · Beispielbank AG · Kontoführung",
+     {"line": "Kontoauszüge und Mitteilungen der Beispielbank zum Girokonto"}),
+    ("Folder: home/Auto\nFacts:\n- Rechnung · Autohaus Muster · Inspektion (2×)\n"
+     "- Versicherungsschein · Beispiel Versicherung AG · Kfz-Versicherung\n- Bescheid · Zulassungsstelle · Kfz-Zulassung",
+     {"line": "Rechnungen der Werkstatt, Kfz-Versicherung und Zulassung des Autos"}),
+)
+# Words that show the model wrote about its task instead of the folder.
+META = re.compile(r"\b(task|folder|description|filing|letters?|JSON|words|facts|given|instructions?)\b", re.I)
 
 
 # ----------------------------------------------------------------- 1. Folders of the archive
@@ -84,9 +96,11 @@ def survey(root: Path, inbox):
     for d, subdirs, names in archive.walk(root, inbox, hidden=False):
         if d == root:
             continue
-        rel = d.relative_to(root).as_posix()
-        if sort.YEAR_DIR.fullmatch(d.name) and d.parent != root:
-            rel = d.parent.relative_to(root).as_posix() + "/" + YEAR
+        parts = d.relative_to(root).parts
+        # Everything below a year folder belongs to <parent>/{year}: sort files into the year
+        # folder only ({year} is always the last folder), what lies below it is filed by hand.
+        at = next((i for i, x in enumerate(parts) if i and sort.YEAR_DIR.fullmatch(x)), None)
+        rel = "/".join(parts) if at is None else "/".join(parts[:at]) + "/" + YEAR
         files = [n for n in names if not n.startswith(".") and not archive.is_temp(n)
                  and (d / n).is_file() and not (d / n).is_symlink()]
         if not files and subdirs:
@@ -152,10 +166,13 @@ class Ollama:
         post(self.url, "/api/generate", {"model": self.model, "keep_alive": llm.KEEP_ALIVE},
                  max(self.timeout, llm.LOAD_TIMEOUT))
 
-    def ask(self, system, user, schema):
+    def ask(self, system, user, schema, examples=()):
+        """examples: (question, answer dict) pairs shown to the model before the question."""
+        shown = [m for q_, a in examples for m in ({"role": "user", "content": q_},
+                                                   {"role": "assistant", "content": json.dumps(a, ensure_ascii=False)})]
         body = {"model": self.model, "stream": False, "keep_alive": llm.KEEP_ALIVE, "format": schema,
                 "options": {"temperature": 0, "num_ctx": self.num_ctx},
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+                "messages": [{"role": "system", "content": system}, *shown, {"role": "user", "content": user}]}
         if self.thinks:
             body["think"] = False
         resp = post(self.url, "/api/chat", body, self.timeout)
@@ -183,11 +200,11 @@ class Ollama:
         return None
 
 
-def ask(client, system, user, schema, tries=2):
+def ask(client, system, user, schema, tries=2, examples=()):
     last = None
     for _ in range(tries):
         try:
-            return client.ask(system, user, schema)
+            return client.ask(system, user, schema, examples) if examples else client.ask(system, user, schema)
         except llm.LLMError as e:
             last = e
     raise last
@@ -230,14 +247,25 @@ def desc_prompt(path, near, total, facts, years):
     parent, siblings = near
     lines = [f"Folder: {path}"]
     if YEAR in path:
-        lines.append(f"({YEAR} stands for its year folders: {', '.join(years)})")
-    lines += [f"Inside: {parent or '(top level)'}",
-              f"Folders next to it: {', '.join(siblings) or '(none)'}",
-              f"Documents in the folder: {total}. Facts of {len(facts)} of them (kind · issuer · subject):"]
+        lines.append(f"({YEAR}: one folder per year, {', '.join(years)})")
+    if siblings:
+        lines.append(f"Next to it: {', '.join(s.rsplit('/', 1)[-1] for s in siblings)}")
+    lines.append(f"Facts ({len(facts)} of {total} documents):")
     for line, count in Counter(fact_line(f) for f in facts).most_common():
         lines.append(f"- {line}" + (f" ({count}×)" if count > 1 else ""))
-    lines += ["", "Write the line for this folder."]
     return "\n".join(lines)
+
+
+def usable(line):
+    """The model's line, or None when it is empty, too long or about its task."""
+    return line if line and len(line.split()) <= MAX_WORDS and not META.search(line) else None
+
+
+def line_from_facts(facts):
+    """Without a usable answer: the most frequent kinds, issuers and subjects."""
+    def top(key, k):
+        return [v for v, _ in Counter(f[key] for f in facts if f[key]).most_common(k)]
+    return " · ".join(", ".join(x) for x in (top("kind", 3), top("issuer", 2), top("subject", 2)) if x)
 
 
 def clean(description: str):
@@ -315,6 +343,8 @@ def write_draft(path: Path, review, kept, results, model, all_paths):
         facts = "; ".join(f + (f" ({n}×)" if n > 1 else "") for f, n in seen)
         if st == "described":
             lines.append(f"# {r['documents']} documents" + (f", read: {facts}" if facts else ""))
+            if r.get("source") == "facts":
+                lines.append("# line put together from the facts (the model's answer was unusable): reword it")
             if len(r["description"].split()) > MAX_WORDS:
                 lines.append(f"# longer than {MAX_WORDS} words: shorten (every line goes into each sort prompt)")
             lines += entry_lines({"path": p, "description": r["description"]})
@@ -424,11 +454,11 @@ def main():
 
     for i, p in enumerate(todo, 1):
         old = results.get(p)
-        if old and not args.again and old.get("model") == args.model and old["status"] in ("described", "empty"):
+        if old and not args.again and old.get("model") == args.model and old.get("v") == RESULTS and old["status"] in ("described", "empty"):
             counts["already done (kept)"] += 1
             continue
         docs = found[p]
-        r = {"status": "", "documents": len(docs), "model": args.model, "generated": date.today().isoformat()}
+        r = {"status": "", "v": RESULTS, "documents": len(docs), "model": args.model, "generated": date.today().isoformat()}
         if not docs:
             r.update(status="empty", note="no documents")
         else:
@@ -444,9 +474,9 @@ def main():
                     report.progress(f"Describing {i}/{len(todo)}: {p}")
                     years = sorted({year_of_doc(d, root) for d in docs} - {""}) if YEAR in p else []
                     user = desc_prompt(p, neighbours(p, paths), len(docs), facts, years)
-                    r.update(status="described", description=clean(ask(client, desc_system, user, DESC_SCHEMA)["description"]))
-                    if not r["description"]:
-                        r.update(status="error", note="empty description")
+                    line = usable(clean(ask(client, desc_system, user, DESC_SCHEMA, examples=DESC_EXAMPLES)["line"]))
+                    r.update(status="described", description=line or line_from_facts(facts),
+                             source="model" if line else "facts")
             except llm.LLMError as e:
                 r.update(status="error", note=f"no usable answer: {e}")
             if gpu is None and r["status"] == "described":

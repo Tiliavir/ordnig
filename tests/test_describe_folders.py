@@ -13,7 +13,7 @@ BANK = "Beispielbank AG Kontoauszug Girokonto Buchungen Lastschrift Gutschrift S
 INS = "Beispiel Versicherung Hausratversicherung Versicherungsschein Beitragsrechnung Ihre Police Schadenmeldung Deckung"
 CAR = "Autohaus Muster Rechnung Inspektion Ölwechsel Bremsen Fahrzeug Kennzeichen Werkstatt Reifenwechsel Termin"
 FACT = {"kind": "Kontoauszug", "issuer": "Beispielbank", "subject": "Girokonto"}
-DESC = {"description": "Kontoauszüge der Beispielbank."}
+DESC = {"line": "Kontoauszüge der Beispielbank."}
 
 
 class FakeOllama:
@@ -24,9 +24,9 @@ class FakeOllama:
     def prepare(self):
         pass
 
-    def ask(self, system, user, schema):
+    def ask(self, system, user, schema, examples=()):
         kind = "fact" if schema is df.FACT_SCHEMA else "desc"
-        self.calls.append({"kind": kind, "system": system, "user": user})
+        self.calls.append({"kind": kind, "system": system, "user": user, "examples": examples})
         queue = self.facts if kind == "fact" else self.descs
         a = queue.pop(0) if queue else (FACT if kind == "fact" else DESC)
         if isinstance(a, Exception):
@@ -118,7 +118,7 @@ class Describe(Tmp):
         bank = next(c["user"] for c in descs if "Bank" in c["user"])
         self.assertIn("Kontoauszug · Beispielbank · Girokonto (3×)", bank)
         self.assertIn("2019, 2020, 2021, 2022", bank)
-        self.assertIn("documents/Versicherung", bank)          # neighbour
+        self.assertIn("Next to it: Versicherung", bank)         # neighbour
         self.assertNotIn("Lastschrift", bank)                  # no document text in the folder step
 
     def test_samples_spread_over_years(self):
@@ -156,13 +156,13 @@ class Describe(Tmp):
     def test_long_description_flagged_and_budget_shown(self):
         self.archive()
         self.run_tool("--only", "documents/Versicherung",
-                      fake=FakeOllama(descs=[{"description": " ".join(["Wort"] * 30)}]))
-        self.assertIn("longer than", self.draft_text())
+                      fake=FakeOllama(descs=[{"line": " ".join(["Wort"] * 30)}]))
+        self.assertIn("put together from the facts", self.draft_text())
         self.assertIn("Sort prompt with this draft", self.out)
 
     def test_quotes_and_colons_survive(self):
         self.put("A/x1.txt", BANK); self.put("A/x2.txt", BANK); self.put("A/x3.txt", BANK)
-        self.run_tool(fake=FakeOllama(descs=[{"description": 'Bank: "Auszüge" # nicht kommentiert'}]))
+        self.run_tool(fake=FakeOllama(descs=[{"line": 'Bank: "Auszüge" # nicht kommentiert'}]))
         self.assertEqual(self.entries()["A"]["description"], 'Bank: "Auszüge" # nicht kommentiert')
 
 
@@ -175,6 +175,51 @@ class Describe(Tmp):
         split = FakeOllama(); split.gpu_share = lambda: 0.5
         self.run_tool("--again", fake=split)
         self.assertIn("only 50% of qwen3:4b is on the GPU", self.err)
+
+
+class Answers(Tmp):
+    def test_task_repeated_gives_line_from_facts(self):
+        self.archive()
+        echo = {"line": "The task is to write a one-line description in German for a folder"}
+        self.run_tool("--only", "documents/Versicherung", fake=FakeOllama(descs=[echo]))
+        e = self.entries()["documents/Versicherung"]
+        self.assertEqual(e["description"], "Kontoauszug · Beispielbank · Girokonto")
+        self.assertIn("put together from the facts", self.draft_text())
+
+    def test_examples_go_with_the_question(self):
+        self.archive()
+        _, fake = self.run_tool("--only", "documents/Versicherung")
+        desc = [c for c in fake.calls if c["kind"] == "desc"]
+        self.assertEqual(desc[0]["examples"], df.DESC_EXAMPLES)
+        self.assertNotIn("Inbox", desc[0]["user"])
+
+    def test_example_questions_look_like_real_ones(self):
+        q = df.desc_prompt("home/Auto", ("home", []), 3, [FACT, FACT], [])
+        self.assertTrue(q.startswith("Folder: home/Auto\nFacts"))
+        for question, answer in df.DESC_EXAMPLES:
+            self.assertTrue(df.usable(answer["line"]))
+
+
+class Years(Tmp):
+    def test_below_a_year_folder_counts_for_the_year_folder(self):
+        for y in (2024, 2025):
+            self.put(f"documents/Steuer/{y}/bescheid.txt", BANK)
+            self.put(f"documents/Steuer/{y}/Markus/Aktien/depot.txt", BANK)
+            (self.root / f"documents/Steuer/{y}/Markus/Leer").mkdir(parents=True)
+        found = df.survey(self.root, self.root / "Inbox")
+        self.assertEqual(sorted(found), ["documents/Steuer/{year}"])
+        self.assertEqual(len(found["documents/Steuer/{year}"]), 4)
+
+    def test_old_results_are_redone(self):
+        self.archive()
+        self.run_tool("--only", "documents/Versicherung")
+        cache = self.state / df.CACHE
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        for r in data["folders"].values():
+            r.pop("v")
+        cache.write_text(json.dumps(data), encoding="utf-8")
+        _, fake = self.run_tool("--only", "documents/Versicherung")
+        self.assertIn("desc", [c["kind"] for c in fake.calls])
 
 
 class Rerun(Tmp):

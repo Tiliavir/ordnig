@@ -9,13 +9,18 @@ It uses the **same model as `sort`** (default `qwen3:4b`), so the descriptions a
 words that model understands. A small model needs small questions, so the work is cut up:
 
 1. **Folders** (no model): every folder with documents is an entry; year folders
-   (`2019`, `2020` …) are merged into `<parent>/{year}`, as in `folders.toml`. Folders that
+   (`2019`, `2020` …) are merged into `<parent>/{year}`, as in `folders.toml`, together with
+   everything below them (`Steuer/2025/Aktien` counts for `Steuer/{year}`: `sort` files only into
+   the year folder, what lies below it is filed by hand). Folders that
    only hold subfolders are structure, not targets. Inbox and hidden folders are left out.
 2. **Facts per document** (one short question each): for up to `--samples` documents per
    folder, spread over the years, the model reads the file name and the first `--chars`
    characters (as `sort` does) and answers only *kind · issuer · subject*.
 3. **One line per folder** (one short question): the model gets the folder path, the folders
-   next to it and the collected facts, never the documents, and writes the description.
+   next to it and the collected facts, never the documents, and writes the description. It
+   first sees two worked examples: without them `qwen3:4b` repeated its instructions instead of
+   answering. An answer that is too long or about the task is not taken; the line is then put
+   together from the most frequent facts and marked in the draft for rewording.
 
 Year patterns and `copy_when` stay your decision; the tool does not guess them. Entries already
 in `folders.toml` are taken over unchanged and not described again, so the draft is always a
