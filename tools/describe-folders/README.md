@@ -1,23 +1,34 @@
 # describe-folders
 
-One-off helper, **not part of ordnig**: a local LLM (Ollama) writes a short description of
-every folder of the archive into `<inbox>/.ordnig/folders.toml`. You read and correct it;
-entries with `reviewed = true` are never overwritten. Build it, run it, throw the image away.
+One-off helper, **not part of ordnig**: drafts the `folders.toml` that `ordnig sort` needs. A
+local language model (Ollama) writes one line per archive folder into
+`<inbox>/.ordnig/folders.draft.toml`. You correct the draft and save it as `folders.toml`; the
+tool never writes `folders.toml` itself. Build it, run it, throw the image away.
 
-The folders are exactly `sort`'s classes: year folders merged into `{year}`, `ignore` from
-`rules.toml`, inbox and hidden folders left out. Texts come from `sort`'s cache
-(`.ordnig/texts.json.gz`), so documents `sort` already read are not read again. Per folder it
-sends the folder path, the neighbour folders and a few documents (spread over the years:
-file name plus the beginning of the text) to Ollama. **Document texts go only to the Ollama
-URL you give**; run Ollama on the same machine.
+It uses the **same model as `sort`** (default `qwen3:4b`), so the descriptions are written in
+words that model understands. A small model needs small questions, so the work is cut up:
 
-Folders with fewer documents with text than `--min-docs` get `status = "too_few"`, empty
-ones `"empty"`; nothing is invented for them. Scans without text become usable after `ordnig run`.
+1. **Folders** (no model): every folder with documents is an entry; year folders
+   (`2019`, `2020` …) are merged into `<parent>/{year}`, as in `folders.toml`. Folders that
+   only hold subfolders are structure, not targets. Inbox and hidden folders are left out.
+2. **Facts per document** (one short question each): for up to `--samples` documents per
+   folder, spread over the years, the model reads the file name and the first `--chars`
+   characters (as `sort` does) and answers only *kind · issuer · subject*.
+3. **One line per folder** (one short question): the model gets the folder path, the folders
+   next to it and the collected facts, never the documents, and writes the description.
+
+Year patterns and `copy_when` stay your decision; the tool does not guess them. Entries already
+in `folders.toml` are taken over unchanged and not described again, so the draft is always a
+complete folder list. Folders with fewer documents with text than `--min-docs` (scans: run
+`ordnig run` first, it adds OCR text) and empty ones are listed with a `# TODO` and no
+description. **Document texts go only to the Ollama URL you give**; run Ollama on the same
+machine.
 
 ## 1. Ollama with an Nvidia GPU (Bazzite, podman)
 
-Written for a GTX 1080 Ti (Pascal, 11 GB); not yet run on that hardware. Pascal needs the Nvidia **580** driver
-branch (the last one for GTX 10) and Bazzite's Nvidia image for GTX 9/10, not the
+Written for a GTX 1080 Ti (Pascal, 11 GB); not yet run on that hardware. `qwen3:4b` (about
+2.5 GB) fits easily; on a CPU it works too, only slower. Pascal needs the Nvidia **580**
+driver branch (the last one for GTX 10) and Bazzite's Nvidia image for GTX 9/10, not the
 `-open` one. Ollama still ships a CUDA 12 runner for compute capability 6.1.
 
 ```sh
@@ -25,37 +36,26 @@ nvidia-smi                               # GTX 1080 Ti, driver 580.x
 nvidia-ctk cdi list                      # must list nvidia.com/gpu=all
 # if not: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 
-# GPU visible in a container?
-podman run --rm --device nvidia.com/gpu=all --security-opt label=disable \
-  --entrypoint nvidia-smi docker.io/ollama/ollama:0.40.19 -L
-
 # Ollama: only on this machine (127.0.0.1), models in a volume that survives the container
 podman run -d --name ollama --device nvidia.com/gpu=all --security-opt label=disable \
   -p 127.0.0.1:11434:11434 -v ollama-models:/root/.ollama \
-  docker.io/ollama/ollama:0.40.19
-podman exec ollama ollama pull qwen3:14b          # about 9 GB
+  docker.io/ollama/ollama:0.40.22
+podman exec ollama ollama pull qwen3:4b
+
+podman exec ollama ollama run qwen3:4b 'Sag Hallo.' --verbose
+podman exec ollama ollama ps             # PROCESSOR: 100% GPU
 ```
 
-Check that the GPU really does the work:
-
-```sh
-podman logs ollama 2>&1 | grep -iE 'compute|gpu'   # 1080 Ti, compute 6.1, ~11 GiB
-podman exec ollama ollama run qwen3:14b 'Sag Hallo.' --verbose
-podman exec ollama ollama ps                        # PROCESSOR: 100% GPU
-nvidia-smi                                          # ~10 GB used by ollama
-```
-
-`ollama ps` shows e.g. `25%/75% CPU/GPU` when the model plus context does not fit: run the
-tool with `--num-ctx 4096`, or use `qwen3:8b` (`ollama pull qwen3:8b`, then `--model qwen3:8b`).
-The tool warns as well when less than the whole model is on the GPU. If the logs show
-no GPU at all, check the driver and CDI steps above.
+The tool warns when less than the whole model is on the GPU. If the logs
+(`podman logs ollama 2>&1 | grep -iE 'compute|gpu'`) show no GPU at all, check the driver and
+CDI steps above.
 
 ## 2. Build
 
 ```sh
 git clone https://github.com/Tiliavir/ordnig && cd ordnig
 podman build -t describe-folders tools/describe-folders
-# other ordnig version: --build-arg ORDNIG_IMAGE=ghcr.io/tiliavir/ordnig:x.y.z
+# other ordnig version (0.11 or newer): --build-arg ORDNIG_IMAGE=ghcr.io/tiliavir/ordnig:x.y.z
 ```
 
 ## 3. Run
@@ -72,28 +72,41 @@ run() {
     describe-folders --inbox /archive/home/00_Eingang "$@"
 }
 run --only 'documents/20_*'     # try a few folders first
-run                             # all folders (estimate: 10–30 s per folder on a 1080 Ti)
-run --missing-only              # continue after an interruption
+run                             # all folders
 ```
 
-It holds ordnig's lock, so `sort` cannot run at the same time. The file is written after
-every folder. Exit codes: 0 done · 1 some folders failed (`status = "error"`, see `note`) ·
+An interrupted run goes on where it stopped: start it again. Described folders are kept, and
+the facts of documents already read are cached in `<inbox>/.ordnig/describe-folders.json`
+(read again only if a file changed or another model is used). `--again` describes the selected
+folders anew from the cached facts, e.g. after you renamed or moved folders.
+
+It holds ordnig's lock, so `sort` cannot run at the same time. The draft is written after every
+folder. Exit codes: 0 done · 1 some folders failed (`# TODO error` in the draft; run again) ·
 2 setup (archive, inbox, Ollama, model, broken `folders.toml`) · 3 locked.
 
-Options (`run --help`): `--samples 8`, `--min-docs 3`, `--chars 1500` (shortened
-automatically to fit `--num-ctx 8192`), `--temperature 0.1`, `--language German`,
-`--model qwen3:14b`, `--ollama http://localhost:11434`, `--out PATH`.
+Options (`run --help`): `--samples 8`, `--min-docs 3`, `--chars 1500`, `--num-ctx 8192`,
+`--timeout 120`, `--language German`, `--model qwen3:4b` (env `ORDNIG_MODEL`),
+`--ollama-url http://localhost:11434` (env `ORDNIG_OLLAMA_URL`), `--only PATTERN`, `--again`,
+`--out PATH`.
 
 ## 4. Review
 
-Read `<inbox>/.ordnig/folders.toml`, correct `description`, `typical_documents` and
-`not_here`, then set `reviewed = true`. Later runs keep reviewed entries as they are (also
-keys you add), even when the folder is gone; unreviewed ones are written again. Comments
-you add to the file are not kept.
+Read `<inbox>/.ordnig/folders.draft.toml`. Above each entry a comment shows how many documents
+the folder holds and what the model read in them. Then:
+
+- correct the descriptions; keep them short, every line goes into each `sort` prompt (the
+  summary shows how many tokens the folder list needs, the draft flags lines that are too long);
+- describe the `# TODO` folders by hand, or delete those `sort` should not file into;
+- add `year` patterns and `copy_when` ([example](../../docs/folders.example.toml));
+- save it as `<inbox>/.ordnig/folders.toml`, then measure: `ordnig sort --eval`.
+
+Later runs take every entry of `folders.toml` over as it is; they only add folders that are
+not in it yet.
 
 ## 5. Clean up
 
 ```sh
 podman rm -f ollama && podman rmi describe-folders
 podman volume rm ollama-models        # only if you no longer want the models
+rm <inbox>/.ordnig/describe-folders.json <inbox>/.ordnig/folders.draft.toml   # when done
 ```

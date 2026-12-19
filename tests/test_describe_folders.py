@@ -7,28 +7,31 @@ BASE = Path(__file__).resolve().parent.parent
 os.environ["ORDNIG_LIB"] = str(BASE / "src")
 spec = importlib.util.spec_from_file_location("describe_folders", BASE / "tools/describe-folders/describe_folders.py")
 df = importlib.util.module_from_spec(spec); spec.loader.exec_module(df)
+llm, folders = df.llm, df.folders
 
 BANK = "Beispielbank AG Kontoauszug Girokonto Buchungen Lastschrift Gutschrift Saldo alter Kontostand neuer Kontostand"
 INS = "Beispiel Versicherung Hausratversicherung Versicherungsschein Beitragsrechnung Ihre Police Schadenmeldung Deckung"
 CAR = "Autohaus Muster Rechnung Inspektion Ölwechsel Bremsen Fahrzeug Kennzeichen Werkstatt Reifenwechsel Termin"
-ANSWER = {"description": "Kontoauszüge der Beispielbank.", "typical_documents": ["Kontoauszug"],
-          "not_here": "Keine Versicherungen."}
+FACT = {"kind": "Kontoauszug", "issuer": "Beispielbank", "subject": "Girokonto"}
+DESC = {"description": "Kontoauszüge der Beispielbank."}
 
 
 class FakeOllama:
-    """Stands in for df.Ollama: records the calls, answers from a list (or ANSWER)."""
-    def __init__(self, answers=None):
-        self.calls, self.answers = [], list(answers or [])
+    """Stands in for df.Ollama: records the calls; facts and descriptions from lists (or defaults)."""
+    def __init__(self, facts=None, descs=None, *_):
+        self.calls, self.facts, self.descs = [], list(facts or []), list(descs or [])
 
-    def check(self):
+    def prepare(self):
         pass
 
-    def chat(self, system, user, temperature, num_ctx):
-        self.calls.append({"system": system, "user": user, "temperature": temperature, "num_ctx": num_ctx})
-        a = self.answers.pop(0) if self.answers else ANSWER
+    def ask(self, system, user, schema):
+        kind = "fact" if schema is df.FACT_SCHEMA else "desc"
+        self.calls.append({"kind": kind, "system": system, "user": user})
+        queue = self.facts if kind == "fact" else self.descs
+        a = queue.pop(0) if queue else (FACT if kind == "fact" else DESC)
         if isinstance(a, Exception):
             raise a
-        return a if isinstance(a, str) else json.dumps(a)
+        return a
 
     def gpu_share(self):
         return 1.0
@@ -38,6 +41,7 @@ class Tmp(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory(); self.root = Path(self.dir.name)
         (self.root / "Inbox").mkdir()
+        self.state = self.root / "Inbox/.ordnig"
 
     def tearDown(self):
         self.dir.cleanup()
@@ -54,231 +58,211 @@ class Tmp(unittest.TestCase):
             self.put(f"documents/Versicherung/police_{n}.txt", f"{INS} Nummer {n}")
         self.put("home/Auto/rechnung.txt", CAR)                       # too few
         (self.root / "home/Neu").mkdir(parents=True)                  # empty leaf
-        self.put("home/Inbox-like/x.txt", CAR)
         self.put("Inbox/brief.txt", BANK)                             # inbox: never a folder
 
     def run_tool(self, *argv, fake=None):
         fake = fake or FakeOllama()
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(df, "Ollama", lambda *a, **k: fake), \
-                mock.patch("sys.argv", ["describe_folders.py", str(self.root), "-j", "1", *argv]), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+             mock.patch.object(df.sort, "check_mounts", lambda root: None), \
+             mock.patch("sys.argv", ["describe_folders.py", str(self.root), *argv]), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                df.state.run(df.main)
-                code = 0
+                code = df.main()
             except SystemExit as e:
                 code = e.code
-        return code, fake, out.getvalue() + err.getvalue()
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code, fake
 
-    @property
-    def result_path(self):
-        return self.root / "Inbox/.ordnig/folders.toml"
+    def draft(self):
+        return tomllib.loads((self.state / df.DRAFT).read_text(encoding="utf-8"))
 
-    def result(self):
-        return tomllib.loads(self.result_path.read_text(encoding="utf-8"))["folder"]
+    def draft_text(self):
+        return (self.state / df.DRAFT).read_text(encoding="utf-8")
+
+    def entries(self):
+        return {e["path"]: e for e in self.draft()["folder"]}
 
 
 class Describe(Tmp):
-    def test_describes_sorts_classes_and_marks_the_rest(self):
+    def test_draft_lists_targets_like_folders_toml(self):
         self.archive()
-        code, fake, out = self.run_tool()
-        self.assertEqual(code, 0, out)
-        r = self.result()
-        self.assertEqual(sorted(r), ["documents/Bank/{year}", "documents/Versicherung", "home/Auto",
-                                     "home/Inbox-like", "home/Neu"])
-        bank = r["documents/Bank/{year}"]
-        self.assertEqual(bank["status"], "described")
-        self.assertIs(bank["reviewed"], False)
-        self.assertEqual(bank["description"], ANSWER["description"])
-        self.assertEqual(bank["documents"], 8); self.assertEqual(bank["with_text"], 8)
-        self.assertEqual(len(bank["examples"]), 8)
-        self.assertIn("2022/auszug_2022_1.txt", bank["examples"])
-        self.assertEqual(r["home/Auto"]["status"], "too_few")
-        self.assertIn("1 of 1", r["home/Auto"]["note"])
-        self.assertEqual(r["home/Neu"]["status"], "empty")
-        self.assertEqual(len(fake.calls), 2)                            # only the described ones
-        self.assertEqual(fake.calls[0]["temperature"], 0.1)
+        code, fake = self.run_tool()
+        self.assertEqual(code, 0, self.out + self.err)
+        e = self.entries()
+        self.assertEqual(set(e), {"documents/Bank/{year}", "documents/Versicherung", "home/Auto", "home/Neu"})
+        self.assertEqual(e["documents/Bank/{year}"]["description"], "Kontoauszüge der Beispielbank")  # full stop gone
+        self.assertNotIn("description", e["home/Auto"])
+        self.assertNotIn("description", e["home/Neu"])
+        text = self.draft_text()
+        self.assertIn("# TODO too_few", text)
+        self.assertIn("# TODO empty", text)
+        self.assertNotIn("Inbox", "".join(e))
+        self.assertNotIn("documents", [p for p in e if "/" not in p])     # structure folders are no targets
 
-    def test_prompt_has_neighbours_years_and_excerpts_only(self):
+    def test_draft_loads_as_folders_toml(self):
         self.archive()
-        self.put("documents/Bank/Depot/d1.txt", BANK)
-        _, fake, _ = self.run_tool("--only", "documents/Bank/*", "--samples", "3")
-        user = fake.calls[0]["user"]
-        self.assertIn("Folder: documents/Bank/{year}", user)
-        self.assertIn("documents from 2019, 2020, 2021, 2022", user)
-        self.assertIn("Parent folder: documents\n", user)
-        self.assertIn("Neighbour folders: documents/Versicherung\n", user)
-        self.assertIn("Subfolders: documents/Bank/Depot\n", user)
-        self.assertEqual(user.count("--- Example"), 3)
-        self.assertIn("German", fake.calls[0]["system"])
+        self.run_tool()
+        (self.state / df.DRAFT).rename(self.state / "folders.toml")
+        cfg = folders.load(self.state / "folders.toml", self.root)
+        self.assertIn("documents/Bank/{year}", cfg.paths)
 
-    def test_excerpt_cut_and_file_name_not_repeated(self):
-        doc = {"rel": "B/brief.pdf", "text": "brief " + "a" * 300 + "b" * 300}
-        user = df.prompt("B", [doc], 1, 1, [], ("", [], []), 300)
-        self.assertIn("--- Example 1: brief.pdf\n" + "a" * 300 + "\n", user)
-        self.assertNotIn("ab", user)
+    def test_small_steps_facts_per_document_then_one_line(self):
+        self.archive()
+        _, fake = self.run_tool("--samples", "3")
+        facts = [c for c in fake.calls if c["kind"] == "fact"]
+        descs = [c for c in fake.calls if c["kind"] == "desc"]
+        self.assertEqual(len(descs), 2)                        # Bank, Versicherung
+        self.assertEqual(len(facts), 3 + 3 + 1)                # Auto read too, then too_few
+        self.assertTrue(all(len(c["user"]) < 2000 for c in facts))
+        bank = next(c["user"] for c in descs if "Bank" in c["user"])
+        self.assertIn("Kontoauszug · Beispielbank · Girokonto (3×)", bank)
+        self.assertIn("2019, 2020, 2021, 2022", bank)
+        self.assertIn("documents/Versicherung", bank)          # neighbour
+        self.assertNotIn("Lastschrift", bank)                  # no document text in the folder step
 
     def test_samples_spread_over_years(self):
-        docs = [{"rel": f"B/{y}/d{i}.txt", "text": "x"} for y in (2019, 2020, 2021) for i in range(5)]
-        picked = df.pick(docs, 3, self.root, "B/{year}")
-        self.assertEqual(sorted(Path(d["rel"]).parent.name for d in picked), ["2019", "2020", "2021"])
-        self.assertEqual(picked, df.pick(docs, 3, self.root, "B/{year}"))   # repeatable
-
-    def test_excerpts_shrink_to_fit_the_context(self):
-        self.assertEqual(df.excerpt_chars(8, 1500, 8192), 1500)
-        small = df.excerpt_chars(8, 1500, 2048)
-        self.assertLess(small, 1500)
-        self.assertLessEqual(8 * small, (2048 - df.RESERVED_TOKENS) * df.CHARS_PER_TOKEN)
-
-    def test_parallel_readers(self):
         self.archive()
-        code, fake, out = self.run_tool("-j", "2")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(len(fake.calls), 2)
+        _, fake = self.run_tool("--samples", "4", "--only", "documents/Bank/*")
+        read = [c["user"] for c in fake.calls if c["kind"] == "fact"]
+        self.assertEqual({next(y for y in ("2019", "2020", "2021", "2022") if f"auszug_{y}" in u) for u in read},
+                         {"2019", "2020", "2021", "2022"})
 
-    def test_ignore_from_rules(self):
+    def test_text_is_cut_to_chars(self):
+        self.put("A/x1.txt", "Wort " * 1000); self.put("A/x2.txt", BANK); self.put("A/x3.txt", BANK)
+        _, fake = self.run_tool("--chars", "200")
+        self.assertTrue(all(len(c["user"]) < 300 for c in fake.calls if c["kind"] == "fact"))
+
+    def test_folders_toml_entries_kept_and_not_described(self):
         self.archive()
-        self.put("Inbox/.ordnig/rules.toml", 'ignore = ["documents/Versicherung"]\n')
-        self.run_tool()
-        self.assertNotIn("documents/Versicherung", self.result())
+        self.state.mkdir()
+        (self.state / "folders.toml").write_text(
+            'review = "_Prüfen"\n[[folder]]\npath = "documents/Versicherung"\ndescription = "Meine Zeile"\n'
+            'copy_when = "Jahresrechnungen"\nyear = \'Jahr (\\d{4})\'\n'
+            '[[folder]]\npath = "Weg/Ordner"\ndescription = "alt"\n', encoding="utf-8")
+        _, fake = self.run_tool()
+        d = self.draft()
+        self.assertEqual(d["review"], "_Prüfen")
+        e = self.entries()
+        self.assertEqual(e["documents/Versicherung"], {"path": "documents/Versicherung", "description": "Meine Zeile",
+                                                       "copy_when": "Jahresrechnungen", "year": r"Jahr (\d{4})"})
+        self.assertIn("year = 'Jahr (\\d{4})'", self.draft_text())                 # literal string, readable
+        self.assertIn("Weg/Ordner", e)
+        self.assertIn("folder not found", self.draft_text())
+        self.assertFalse(any("police_" in c["user"] or c["user"].startswith("Folder: documents/Versicherung")
+                             for c in fake.calls))
+        self.assertEqual((self.state / "folders.toml").read_text(encoding="utf-8").count("Meine Zeile"), 1)
+
+    def test_long_description_flagged_and_budget_shown(self):
+        self.archive()
+        self.run_tool("--only", "documents/Versicherung",
+                      fake=FakeOllama(descs=[{"description": " ".join(["Wort"] * 30)}]))
+        self.assertIn("longer than", self.draft_text())
+        self.assertIn("Sort prompt with this draft", self.out)
+
+    def test_quotes_and_colons_survive(self):
+        self.put("A/x1.txt", BANK); self.put("A/x2.txt", BANK); self.put("A/x3.txt", BANK)
+        self.run_tool(fake=FakeOllama(descs=[{"description": 'Bank: "Auszüge" # nicht kommentiert'}]))
+        self.assertEqual(self.entries()["A"]["description"], 'Bank: "Auszüge" # nicht kommentiert')
 
 
 class Rerun(Tmp):
-    def test_reviewed_entries_are_kept_others_regenerated(self):
+    def test_continues_and_reuses_facts(self):
         self.archive()
         self.run_tool()
-        text = self.result_path.read_text(encoding="utf-8")
-        text = text.replace('[folder."documents/Versicherung"]\nstatus = "described"\nreviewed = false',
-                            '[folder."documents/Versicherung"]\nstatus = "described"\nreviewed = true\nmine = "hand"')
-        text += '\n[folder."documents/Gone"]\nreviewed = true\ndescription = "alt"\n'
-        text += '\n[folder."documents/GoneToo"]\nreviewed = false\ndescription = "alt"\n'
-        self.result_path.write_text(text, encoding="utf-8")
-        other = dict(ANSWER, description="Neu beschrieben.")
-        code, fake, out = self.run_tool(fake=FakeOllama([other]))
-        self.assertEqual(code, 0, out)
-        r = self.result()
-        self.assertEqual(r["documents/Versicherung"]["mine"], "hand")
-        self.assertEqual(r["documents/Versicherung"]["description"], ANSWER["description"])
-        self.assertEqual(r["documents/Bank/{year}"]["description"], "Neu beschrieben.")
-        self.assertEqual(r["documents/Gone"]["description"], "alt")          # reviewed: kept although gone
-        self.assertNotIn("documents/GoneToo", r)
-        self.assertEqual(len(fake.calls), 1)
-        self.assertIn("folder is gone: documents/Gone", out)
+        _, fake = self.run_tool()
+        self.assertFalse([c for c in fake.calls if c["kind"] == "desc"])         # described: kept
+        self.assertFalse([c for c in fake.calls if c["kind"] == "fact" and "auszug" in c["user"]])
+        self.assertIn("already done", self.out)
 
-    def test_missing_only_and_only_keep_the_rest(self):
+    def test_again_describes_with_cached_facts(self):
         self.archive()
         self.run_tool()
-        code, fake, _ = self.run_tool("--missing-only")
-        self.assertEqual((code, len(fake.calls)), (0, 0))
-        code, fake, _ = self.run_tool("--only", "documents/Versicherung")
-        self.assertEqual(len(fake.calls), 1)
-        self.assertIn("documents/Bank/{year}", self.result())
+        _, fake = self.run_tool("--again", "--only", "documents/Bank/*")
+        self.assertEqual([c["kind"] for c in fake.calls], ["desc"])
 
-    def test_broken_file_is_not_overwritten(self):
+    def test_other_model_describes_again(self):
         self.archive()
-        (self.root / "Inbox/.ordnig").mkdir(parents=True)
-        self.result_path.write_text('[folder."a"]\nreviewed = "yes"\n', encoding="utf-8")
-        code, fake, out = self.run_tool()
+        self.run_tool("--only", "documents/Versicherung")
+        _, fake = self.run_tool("--only", "documents/Versicherung", "--model", "other:1b")
+        self.assertIn("desc", [c["kind"] for c in fake.calls])
+        self.assertIn("other:1b", self.draft_text())
+
+    def test_changed_document_is_read_again(self):
+        self.archive()
+        self.run_tool("--only", "documents/Versicherung")
+        p = self.root / "documents/Versicherung/police_0.txt"
+        p.write_text(INS + " neu und länger", encoding="utf-8")
+        _, fake = self.run_tool("--only", "documents/Versicherung", "--again")
+        self.assertEqual(sum(c["kind"] == "fact" for c in fake.calls), 1)
+
+    def test_broken_folders_toml_stops(self):
+        self.archive()
+        self.state.mkdir()
+        (self.state / "folders.toml").write_text("[[folder]\npath = ", encoding="utf-8")
+        code, _ = self.run_tool()
         self.assertEqual(code, 2)
-        self.assertIn("reviewed must be true or false", out)
-        self.assertEqual(self.result_path.read_text(encoding="utf-8"), '[folder."a"]\nreviewed = "yes"\n')
-        self.result_path.write_text("not toml =", encoding="utf-8")
-        self.assertEqual(self.run_tool()[0], 2)
+        self.assertFalse((self.state / df.DRAFT).exists())
 
 
 class Failures(Tmp):
     def test_bad_answers_retry_then_error_and_go_on(self):
         self.archive()
-        fake = FakeOllama(["nonsense", '{"description": ""}', OSError("connection reset")])
-        code, fake, out = self.run_tool(fake=fake)
-        self.assertEqual(code, 1, out)
-        r = self.result()
-        self.assertEqual(r["documents/Bank/{year}"]["status"], "error")
-        self.assertIn("description missing", r["documents/Bank/{year}"]["note"])
-        self.assertEqual(r["documents/Versicherung"]["status"], "described")   # retry after the reset
-        self.assertEqual(len(fake.calls), 4)
+        err = llm.LLMError("answer is not JSON")
+        code, _ = self.run_tool("--only", "documents/*",
+                                fake=FakeOllama(descs=[err, err, DESC]))
+        self.assertEqual(code, 1)
+        text = self.draft_text()
+        self.assertIn("# TODO error", text)
+        self.assertEqual(sum("description" in e for e in self.entries().values()), 1)
+        code, _ = self.run_tool("--only", "documents/*")                 # errors are tried again
+        self.assertEqual(code, 0)
 
-    def test_parse_answer(self):
-        self.assertEqual(df.parse_answer(json.dumps(ANSWER)),
-                         (ANSWER["description"], ["Kontoauszug"], "Keine Versicherungen."))
-        for bad in ("[]", '{"description": "x", "typical_documents": [], "not_here": ""}',
-                    '{"description": "x", "typical_documents": ["a"]}'):
-            with self.assertRaises(df.Failed):
-                df.parse_answer(bad)
-
-    def test_bad_options_and_missing_inbox(self):
+    def test_ollama_missing_stops_before_reading(self):
         self.archive()
-        self.assertEqual(self.run_tool("--samples", "0")[0], 2)
-        self.assertEqual(self.run_tool("--inbox", str(self.root / "nope"))[0], 2)
+        fake = FakeOllama()
+        fake.prepare = mock.Mock(side_effect=llm.LLMError("not reachable"))
+        code, _ = self.run_tool(fake=fake)
+        self.assertEqual(code, 2)
+        self.assertFalse(fake.calls)
 
 
-class Toml(unittest.TestCase):
-    def test_round_trip_of_awkward_text(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "f.toml"
-            data = {'a/"b"\\c/{year}': {"status": "described", "reviewed": False,
-                                       "description": 'Zeile 1\nZeile "2"\t\\ Grüße \x01',
-                                       "typical_documents": ["Ä", 'b"'], "documents": 3, "extra": 1.5}}
-            df.write_folders(p, data)
-            self.assertEqual(tomllib.loads(p.read_text(encoding="utf-8"))["folder"], data)
-            self.assertFalse((Path(d) / "f.toml.tmp").exists())
+class Client(unittest.TestCase):
+    """df.Ollama against a local HTTP server."""
+    def serve(self, answers):
+        calls = []
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                calls.append((self.path, body))
+                status, data = answers.get(self.path, (200, {}))
+                raw = json.dumps(data).encode()
+                self.send_response(status); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}", calls
 
+    def test_ask_sends_schema_temperature_0_and_no_thinking(self):
+        url, calls = self.serve({"/api/show": (200, {"capabilities": ["completion", "thinking"]}),
+                                 "/api/chat": (200, {"message": {"content": json.dumps(FACT)}})})
+        c = df.Ollama(url, "qwen3:4b", 5, 4096)
+        c.prepare()
+        self.assertEqual(c.ask("s", "u", df.FACT_SCHEMA), FACT)
+        body = calls[-1][1]
+        self.assertEqual((body["format"], body["options"]["temperature"], body["think"]), (df.FACT_SCHEMA, 0, False))
 
-class Handler(http.server.BaseHTTPRequestHandler):
-    """A minimal Ollama: /api/tags, /api/chat, /api/ps."""
-    requests = []
-
-    def log_message(self, *a):
-        pass
-
-    def reply(self, obj):
-        body = json.dumps(obj).encode()
-        self.send_response(200); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path == "/api/tags":
-            self.reply({"models": [{"name": "qwen3:14b", "model": "qwen3:14b"}]})
-        elif self.path == "/api/ps":
-            self.reply({"models": [{"name": "qwen3:14b", "size": 100, "size_vram": 100}]})
-        else:
-            self.send_error(404)
-
-    def do_POST(self):
-        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        Handler.requests.append((self.path, payload))
-        self.reply({"message": {"role": "assistant", "content": json.dumps(ANSWER)}})
-
-
-class Http(unittest.TestCase):
-    def setUp(self):
-        Handler.requests = []
-        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def tearDown(self):
-        self.server.shutdown(); self.server.server_close()
-
-    def test_request_shape(self):
-        c = df.Ollama(self.url, "qwen3:14b", 10)
-        c.check()
-        self.assertEqual(df.parse_answer(c.chat("sys", "user", 0.1, 4096))[0], ANSWER["description"])
-        path, p = Handler.requests[0]
-        self.assertEqual(path, "/api/chat")
-        self.assertEqual((p["model"], p["stream"], p["think"]), ("qwen3:14b", False, False))
-        self.assertEqual(p["format"], df.SCHEMA)
-        self.assertEqual(p["options"], {"temperature": 0.1, "num_ctx": 4096})
-        self.assertEqual([m["role"] for m in p["messages"]], ["system", "user"])
-        self.assertEqual(c.gpu_share(), 1.0)
-
-    def test_missing_model_and_no_server_stop(self):
-        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
-            df.Ollama(self.url, "qwen3:8b", 10).check()
-        self.assertEqual(e.exception.code, 2)
-        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
-            df.Ollama("http://127.0.0.1:9", "qwen3:14b", 2).check()
-        self.assertEqual(e.exception.code, 2)
+    def test_missing_model_and_bad_answer_are_errors(self):
+        url, _ = self.serve({"/api/show": (404, {"error": "not found"}),
+                             "/api/chat": (200, {"message": {"content": '{"kind": 1}'}})})
+        c = df.Ollama(url, "qwen3:4b", 5, 4096)
+        with self.assertRaisesRegex(llm.LLMError, "not pulled"):
+            c.prepare()
+        with self.assertRaisesRegex(llm.LLMError, "answer without"):
+            c.ask("s", "u", df.FACT_SCHEMA)
 
 
 if __name__ == "__main__":

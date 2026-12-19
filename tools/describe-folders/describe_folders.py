@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 """
-describe_folders.py – asks a local LLM (Ollama) for a short description of every folder of the
-archive and writes them to <inbox>/.ordnig/folders.toml, for people to read and correct.
+describe_folders.py – drafts the folder list `ordnig sort` needs: a local language model
+(Ollama, by default the same model sort uses) writes one line per archive folder into
+<inbox>/.ordnig/folders.draft.toml. You read and correct the draft and save it as folders.toml;
+this tool never writes folders.toml.
 
-A one-off helper, not part of ordnig: it runs in its own image built on top of the ordnig
-image and uses sort's reading code, so the folders are exactly sort's classes (year folders
-merged into {year}, `ignore` from rules.toml, inbox and hidden folders left out) and the texts
-come from sort's cache (.ordnig/texts.json.gz) where sort already read them.
+A one-off helper, not part of ordnig: it runs in its own image on top of the ordnig image and
+uses ordnig's reading code (sort.extract) and its HTTP call to Ollama (llm.Model._call).
 
-Per folder it picks a few documents spread over the years, takes the beginning of each text
-and sends folder path, neighbour folders, file names and text excerpts to Ollama with a JSON
-schema. Document texts go to the Ollama URL and nowhere else.
+The work is cut into small steps, so that a small model (qwen3:4b) can do it:
+  1. Folders (no model): every folder with documents is a candidate; year folders (2019, 2020 …)
+     are merged into <parent>/{year}, as in folders.toml. Folders holding only subfolders are
+     structure, not targets. Inbox and hidden folders are left out.
+  2. Facts per document (one short call each): for a few documents per folder, spread over the
+     years, the model reads the file name and the start of the text and answers only
+     kind · issuer · subject. Cached, so an interrupted run goes on where it stopped.
+  3. One line per folder (one short call): the model gets the folder path, its neighbours and
+     the collected facts, not the documents, and writes the description.
+Nothing else is left to the model: no year patterns, no copy_when (your decisions).
 
-folders.toml, per folder:
-  status       described · too_few (fewer documents with text than --min-docs) · empty · error
-  reviewed     false; set it to true after correcting an entry by hand – such entries are
-               kept as they are on every later run, even if the folder is gone
-  description, typical_documents, not_here   the model's answer (only with status described)
-  documents, with_text, examples, note, model, generated
+Entries already in folders.toml are taken over unchanged and not described again, so the draft
+is always a complete folder list. State between runs: <inbox>/.ordnig/describe-folders.json.
+Document texts go only to the Ollama URL you give.
 
-Exit codes: 0 done · 1 some folders failed (status error) · 2 setup (archive, inbox, Ollama,
-model, broken folders.toml) · 3 another ordnig run holds the lock.
+Exit codes: 0 done · 1 some folders failed · 2 setup (archive, inbox, Ollama, model, broken folders.toml) ·
+3 another ordnig run holds the lock.
 """
-import argparse, fnmatch, importlib.util, json, os, random, re, sys, time, tomllib, urllib.error, urllib.request
-from collections import defaultdict
+import argparse, fnmatch, importlib.util, json, os, random, sys, time, tomllib, types
+from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 
@@ -32,240 +36,244 @@ LIB = Path(os.environ.get("ORDNIG_LIB") or Path(__file__).resolve().parent)
 def _load(name):
     spec = importlib.util.spec_from_file_location(name, LIB / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod          # sort's parallel readers pickle functions by module name
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 sort = _load("sort")
-state, archive, versions, report = sort.state, sort.archive, sort.versions, sort.report
+state, archive, versions, report, llm, folders = sort.state, sort.archive, sort.versions, sort.report, \
+    sort.llm, sort.folders
 
-FOLDERS = "folders.toml"
+
+def post(url, path, body, timeout, meaning=None):
+    """ordnig's HTTP call to Ollama (errors as llm.LLMError), without a folder list."""
+    return llm.Model._call(types.SimpleNamespace(url=url), path, body, timeout, meaning)
+
+DRAFT = "folders.draft.toml"
+CACHE = "describe-folders.json"
+YEAR = folders.YEAR
 STATUSES = ("described", "too_few", "empty", "error")
-GENERATED_KEYS = ("status", "reviewed", "description", "typical_documents", "not_here",
-                  "documents", "with_text", "examples", "note", "model", "generated")
-SCHEMA = {
-    "type": "object",
-    "properties": {
-        "description": {"type": "string"},
-        "typical_documents": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6},
-        "not_here": {"type": "string"},
-    },
-    "required": ["description", "typical_documents", "not_here"],
-}
-CHARS_PER_TOKEN = 3          # conservative for German text
-RESERVED_TOKENS = 1200       # instructions, folder lists and the answer
-SYSTEM = """You describe the folders of a personal document archive. A classifier will later \
-read your descriptions to decide into which folder a new document belongs, so describe what \
-the folder's documents have in common: issuer or sender, kind of document, subject, person or \
-object. Use only what the examples show; do not invent. Do not repeat amounts, dates, \
-addresses, account, customer or contract numbers. Write in {language}. Answer with JSON only."""
+MAX_WORDS = 20                  # description longer than this: flagged in the draft
+MAX_NEIGHBOURS = 20
+
+FACT_SCHEMA = {"type": "object",
+               "properties": {"kind": {"type": "string"}, "issuer": {"type": "string"},
+                              "subject": {"type": "string"}},
+               "required": ["kind", "issuer", "subject"]}
+DESC_SCHEMA = {"type": "object", "properties": {"description": {"type": "string"}},
+               "required": ["description"]}
+
+FACT_SYSTEM = """You read the start of one document from a personal archive and name three facts, \
+each in 1–4 words, in {language}:
+- kind: the kind of document (e.g. Kontoauszug, Rechnung, Versicherungsschein, Lohnabrechnung)
+- issuer: who wrote it (company or authority), "" if unclear
+- subject: what it is about (e.g. Girokonto, Hausrat, Auto, Einkommensteuer)
+No amounts, dates, numbers or names of private persons. Answer with JSON only."""
+
+DESC_SYSTEM = """You write one line for a folder of a personal archive. A filing program will later \
+read only this line to decide whether a new letter belongs in the folder, so name the kinds of \
+documents and the issuer or subject they share, in the words the letters use. \
+Use only the facts given; do not invent. At most {words} words, in {language}, no full stop at \
+the end. No amounts, dates, numbers or names of private persons. Answer with JSON only."""
 
 
-class Failed(Exception):
-    """The model gave no usable answer for one folder."""
+# ----------------------------------------------------------------- 1. Folders of the archive
+def survey(root: Path, inbox):
+    """{path as in folders.toml: [documents]}; a document is the list of its versions (x.doc,
+    x.odt, x_pdfa.pdf …), best version for reading first. Empty leaf folders count with []."""
+    out = {}
+    for d, subdirs, names in archive.walk(root, inbox, hidden=False):
+        if d == root:
+            continue
+        rel = d.relative_to(root).as_posix()
+        if sort.YEAR_DIR.fullmatch(d.name) and d.parent != root:
+            rel = d.parent.relative_to(root).as_posix() + "/" + YEAR
+        files = [n for n in names if not n.startswith(".") and not archive.is_temp(n)
+                 and (d / n).is_file() and not (d / n).is_symlink()]
+        if not files and subdirs:
+            continue                                   # structure only
+        groups = defaultdict(list)
+        for n in files:
+            groups[versions.document_of(n)].append(n)
+        docs = out.setdefault(rel, [])
+        docs += [[d / n for n in sorted(v, key=lambda x: (versions.preference(x), x))] for v in groups.values()]
+    return out
 
 
-# ----------------------------------------------------------------- Folders of the archive
-def survey(root: Path, inbox: Path, ignore):
-    """{label: {"documents": n, "dirs": set of folders}} for sort's classes; empty leaf folders
-    are included with 0 documents (a new folder may still be a target)."""
-    out = defaultdict(lambda: {"documents": 0, "dirs": set()})
-    for (rel_dir, _), _names in sort.walk_archive(root, inbox, ignore).items():
-        e = out[sort.label_of(rel_dir)]
-        e["documents"] += 1; e["dirs"].add(rel_dir)
-    for d, subdirs, _ in archive.walk(root, inbox, ignore, hidden=False):
-        if d != root and not subdirs:
-            rel = str(d.relative_to(root))
-            out[sort.label_of(rel)]["dirs"].add(rel)
-    return dict(out)
-
-
-def _folder(label: str):
-    """The folder a class stands for: 'Bank/{year}' is the folder 'Bank'."""
-    return label[:-len("/" + sort.YEAR)] if label.endswith("/" + sort.YEAR) else label
-
-
-def _parent(path: str):
-    return path.rsplit("/", 1)[0] if "/" in path else ""
-
-
-def neighbours(label: str, labels):
-    """(parent, siblings, children) by folder: the model needs them to say what does NOT belong here."""
-    me = _folder(label)
-    parent = _parent(me)
-    siblings = sorted(l for l in labels if _folder(l) != me and _parent(_folder(l)) == parent)
-    children = sorted(l for l in labels if l != label and _parent(_folder(l)) == me)
-    return parent, siblings, children
-
-
-def year_of_doc(rel: str, root: Path):
+def year_of_doc(doc, root: Path):
     """Spread key: the year folder in the path, else the year the file was last changed."""
-    for part in reversed(Path(rel).parent.parts):
+    for part in reversed(doc[0].relative_to(root).parent.parts):
         if sort.YEAR_DIR.fullmatch(part):
             return part
     try:
-        return time.strftime("%Y", time.localtime((root / rel).stat().st_mtime))
+        return time.strftime("%Y", time.localtime(doc[0].stat().st_mtime))
     except OSError:
         return ""
 
 
-def pick(docs, n: int, root: Path, seed: str):
-    """n documents spread over the years: round robin over the years (newest first), random but
-    repeatable within a year."""
+def spread(docs, root: Path, seed: str):
+    """All documents in reading order: round robin over the years (newest first), random but
+    repeatable within a year, so the first n cover as many years as possible."""
     by_year = defaultdict(list)
-    for d in sorted(docs, key=lambda d: d["rel"]):
-        by_year[year_of_doc(d["rel"], root)].append(d)
+    for d in sorted(docs, key=lambda d: str(d[0])):
+        by_year[year_of_doc(d, root)].append(d)
     rnd = random.Random(seed)
     queues = [rnd.sample(v, len(v)) for _, v in sorted(by_year.items(), reverse=True)]
     out = []
-    while len(out) < n and any(queues):
+    while any(queues):
         for q in queues:
-            if q and len(out) < n:
+            if q:
                 out.append(q.pop(0))
     return out
 
 
-def shown_name(doc, label):
-    """File name as shown in the prompt and in examples: with the year folder for {year} classes."""
-    rel, base = doc["rel"], _folder(label) + "/"
-    return rel[len(base):] if rel.startswith(base) else Path(rel).name
+def neighbours(path: str, paths):
+    """(parent, folders next to this one): context for the model, nothing more. A {year} folder
+    counts as the folder above its years."""
+    def parent_of(p):
+        p = p[:-len("/" + YEAR)] if p.endswith("/" + YEAR) else p
+        return p.rsplit("/", 1)[0] if "/" in p else ""
+    parent = parent_of(path)
+    near = [p for p in paths if p != path and parent_of(p) == parent]
+    return parent, near[:MAX_NEIGHBOURS]
 
 
-def body(doc):
-    """Text of a learned document without the file name sort puts in front."""
-    stem = Path(doc["rel"]).stem
-    text = doc["text"]
-    return text[len(stem) + 1:] if text.startswith(stem + " ") else text
-
-
-# ----------------------------------------------------------------- Prompt and Ollama
-def excerpt_chars(n_docs: int, chars: int, num_ctx: int):
-    """Characters per excerpt: --chars, shortened so that all excerpts fit the context."""
-    budget = max(0, num_ctx - RESERVED_TOKENS) * CHARS_PER_TOKEN
-    return max(200, min(chars, budget // max(1, n_docs)))
-
-
-def prompt(label, sample, total, with_text, years, near, per_doc):
-    parent, siblings, children = near
-    lines = [f"Folder: {label}"]
-    if "{year}" in label:
-        lines.append(f"({{year}} stands for year folders; documents from {', '.join(years)})")
-    lines += [f"Parent folder: {parent or '(top level)'}",
-              f"Neighbour folders: {', '.join(siblings) or '(none)'}"]
-    if children:
-        lines.append(f"Subfolders: {', '.join(children)}")
-    lines += [f"Documents in this folder: {total} ({with_text} with text); {len(sample)} examples follow.", ""]
-    for i, d in enumerate(sample, 1):
-        lines += [f"--- Example {i}: {shown_name(d, label)}", body(d)[:per_doc], ""]
-    lines += ["Describe this folder as JSON:",
-              "- description: 1–3 sentences, what is filed here",
-              "- typical_documents: 2–6 short names of typical documents",
-              "- not_here: 1 sentence, what does NOT belong here, especially compared with the neighbour folders"]
-    return "\n".join(lines)
-
-
+# ----------------------------------------------------------------- Ollama
 class Ollama:
-    def __init__(self, url: str, model: str, timeout: int):
-        self.url, self.model, self.timeout = url.rstrip("/"), model, timeout
+    """Short JSON questions to one model; every failure is an llm.LLMError."""
 
-    def _call(self, path, payload=None):
-        data = None if payload is None else json.dumps(payload).encode()
-        req = urllib.request.Request(self.url + path, data=data, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.load(r)
+    def __init__(self, url, model, timeout, num_ctx):
+        self.url, self.model, self.timeout, self.num_ctx = url.rstrip("/"), model, timeout, num_ctx
+        self.thinks = False
 
-    def check(self):
-        """Stops (exit 2) if Ollama is unreachable or the model is not pulled."""
+    def prepare(self):
+        info = post(self.url, "/api/show", {"model": self.model}, 30,
+                        {404: f"model {self.model} not pulled (podman exec ollama ollama pull {self.model})"})
+        self.thinks = "thinking" in (info.get("capabilities") or [])
+        post(self.url, "/api/generate", {"model": self.model, "keep_alive": llm.KEEP_ALIVE},
+                 max(self.timeout, llm.LOAD_TIMEOUT))
+
+    def ask(self, system, user, schema):
+        body = {"model": self.model, "stream": False, "keep_alive": llm.KEEP_ALIVE, "format": schema,
+                "options": {"temperature": 0, "num_ctx": self.num_ctx},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if self.thinks:
+            body["think"] = False
+        resp = post(self.url, "/api/chat", body, self.timeout)
+        msg = resp.get("message")
+        if not isinstance(msg, dict):
+            raise llm.LLMError("response without message")
+        if resp.get("done_reason") == "length":
+            raise llm.LLMError("answer cut off")
         try:
-            tags = self._call("/api/tags")
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            state.stop(f"Ollama not reachable at {self.url}: {getattr(e, 'reason', e)}\n"
-                       f"Start it (see tools/describe-folders/README.md) or pass --ollama URL.")
-        names = {m.get("name") for m in tags.get("models", [])} | {m.get("model") for m in tags.get("models", [])}
-        if self.model not in names and f"{self.model}:latest" not in names:
-            state.stop(f"Model {self.model} not found in Ollama. Pull it: podman exec ollama ollama pull {self.model}")
-
-    def chat(self, system, user, temperature, num_ctx):
-        return self._call("/api/chat", {
-            "model": self.model, "stream": False, "think": False, "format": SCHEMA,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "options": {"temperature": temperature, "num_ctx": num_ctx},
-        })["message"]["content"]
+            data = json.loads(msg.get("content"))
+        except (TypeError, ValueError):
+            raise llm.LLMError(f"answer is not JSON: {str(msg.get('content'))[:80]!r}") from None
+        if not isinstance(data, dict) or any(not isinstance(data.get(k), str) for k in schema["required"]):
+            raise llm.LLMError(f"answer without {', '.join(schema['required'])}")
+        return {k: " ".join(data[k].split()) for k in schema["required"]}
 
     def gpu_share(self):
         """Share of the loaded model in VRAM (0–1), None if unknown."""
         try:
-            for m in self._call("/api/ps").get("models", []):
+            for m in post(self.url, "/api/ps", {}, 30).get("models", []):
                 if m.get("name") in (self.model, f"{self.model}:latest") and m.get("size"):
                     return m.get("size_vram", 0) / m["size"]
-        except (urllib.error.URLError, OSError, ValueError):
+        except llm.LLMError:
             pass
         return None
 
 
-def parse_answer(text: str):
-    """The model's JSON -> (description, typical_documents, not_here); Failed if unusable."""
-    try:
-        a = json.loads(text)
-    except ValueError as e:
-        raise Failed(f"no JSON: {e}")
-    if not isinstance(a, dict):
-        raise Failed("no JSON object")
-    desc, typ, nh = a.get("description"), a.get("typical_documents"), a.get("not_here")
-    if not (isinstance(desc, str) and desc.strip()):
-        raise Failed("description missing")
-    if not (isinstance(typ, list) and typ and all(isinstance(t, str) and t.strip() for t in typ)):
-        raise Failed("typical_documents missing")
-    if not isinstance(nh, str):
-        raise Failed("not_here missing")
-    return desc.strip(), [t.strip() for t in typ], nh.strip()
-
-
-def describe(client, system, user, temperature, num_ctx, tries=2):
+def ask(client, system, user, schema, tries=2):
     last = None
     for _ in range(tries):
         try:
-            return parse_answer(client.chat(system, user, temperature, num_ctx))
-        except (Failed, urllib.error.URLError, OSError, KeyError, TypeError, ValueError) as e:
+            return client.ask(system, user, schema)
+        except llm.LLMError as e:
             last = e
-    raise Failed(str(getattr(last, "reason", last)))
+    raise last
 
 
-# ----------------------------------------------------------------- folders.toml
-def read_folders(path: Path):
-    """{label: entry} of an existing file; stops on anything it cannot read safely."""
+# ----------------------------------------------------------------- 2. Facts per document
+def fact_key(path: Path, root: Path, model: str):
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return f"{model}|{path.relative_to(root).as_posix()}|{st.st_size}|{st.st_mtime_ns}"
+
+
+def facts_for(docs, n, root, client, system, chars, cache, model, lang):
+    """Facts of up to n documents with text, in spread order -> ([facts], documents with text found, read).
+    Reads at most 3·n documents: scans without text are skipped (ordnig run adds OCR text)."""
+    out, read = [], 0
+    for doc in docs:
+        if len(out) >= n or read >= 3 * n:
+            break
+        read += 1
+        path, text = sort.first_text(doc, lang)
+        if path is None:
+            continue
+        key = fact_key(path, root, model)
+        if key not in cache:
+            user = f"File name: {path.name}\n\nStart of the document:\n{text[:chars]}"
+            cache[key] = ask(client, system, user, FACT_SCHEMA)
+        out.append({"file": path.relative_to(root).as_posix(), **cache[key]})
+    return out
+
+
+def fact_line(f):
+    return " · ".join(v for v in (f["kind"], f["issuer"], f["subject"]) if v)
+
+
+# ----------------------------------------------------------------- 3. One line per folder
+def desc_prompt(path, near, total, facts, years):
+    parent, siblings = near
+    lines = [f"Folder: {path}"]
+    if YEAR in path:
+        lines.append(f"({YEAR} stands for its year folders: {', '.join(years)})")
+    lines += [f"Inside: {parent or '(top level)'}",
+              f"Folders next to it: {', '.join(siblings) or '(none)'}",
+              f"Documents in the folder: {total}. Facts of {len(facts)} of them (kind · issuer · subject):"]
+    for line, count in Counter(fact_line(f) for f in facts).most_common():
+        lines.append(f"- {line}" + (f" ({count}×)" if count > 1 else ""))
+    lines += ["", "Write the line for this folder."]
+    return "\n".join(lines)
+
+
+def clean(description: str):
+    d = " ".join(description.split()).strip(' "')
+    return d[:-1] if d.endswith(".") else d
+
+
+# ----------------------------------------------------------------- folders.toml and the draft
+def read_existing(path: Path):
+    """(review folder or None, {path: entry as written}) of folders.toml; not validated here (sort does)."""
     if not path.exists():
-        return {}
+        return None, {}
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
-        state.stop(f"{path}: {e}\nFix it by hand or move it away – not overwriting it.")
-    errors = []
-    unknown = set(raw) - {"folder"}
-    if unknown:
-        errors.append(f"unknown keys: {', '.join(sorted(unknown))}")
-    folders = raw.get("folder", {})
-    if not isinstance(folders, dict):
-        errors.append("[folder.\"…\"] tables expected")
-        folders = {}
-    for label, e in folders.items():
-        if not isinstance(e, dict):
-            errors.append(f"{label}: table expected")
-        elif not isinstance(e.get("reviewed", False), bool):
-            errors.append(f"{label}: reviewed must be true or false")
-    if errors:
-        state.stop(f"{path}:\n  " + "\n  ".join(errors) + "\nFix it by hand – not overwriting it.")
-    return folders
+        state.stop(f"{path}: {e}\nFix it or move it away, then run again.")
+    entries = raw.get("folder", [])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) and isinstance(e.get("path"), str)
+                                                for e in entries):
+        state.stop(f"{path}: [[folder]] tables with path expected. Fix it or move it away.")
+    return raw.get("review"), {e["path"].strip("/").strip(): e for e in entries}
 
 
-def toml_str(s: str):
+def q(v):
+    """A TOML value: strings with escapes, or literal if they hold backslashes; numbers and booleans as they are (kept entries)."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    v = str(v)
+    if "\\" in v and "'" not in v and all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in v):
+        return "'" + v + "'"                       # literal string: a year pattern stays readable
     out = []
-    for ch in s:
+    for ch in v:
         if ch in '"\\':
             out.append("\\" + ch)
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\t":
-            out.append("\\t")
         elif ord(ch) < 0x20 or ord(ch) == 0x7F:
             out.append(f"\\u{ord(ch):04X}")
         else:
@@ -273,151 +281,195 @@ def toml_str(s: str):
     return '"' + "".join(out) + '"'
 
 
-def toml_value(v):
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, float):
-        return repr(v)
-    if isinstance(v, str):
-        return toml_str(v)
-    if isinstance(v, (date,)):
-        return v.isoformat()
-    if isinstance(v, list):
-        return "[" + ", ".join(toml_value(x) for x in v) + "]"
-    raise TypeError(f"cannot write {type(v).__name__} to TOML")
+def entry_lines(e):
+    out = ["[[folder]]", f"path = {q(e['path'])}"]
+    for k, v in e.items():
+        if k != "path":
+            out.append(f"{k} = {q(v)}")
+    return out
 
 
 HEADER = """\
-# Folder descriptions for ordnig – written by tools/describe-folders, for people to read.
-# Correct an entry by hand and set reviewed = true: later runs keep it as it is.
-# status: described · too_few (too few documents with text) · empty · error
+# Draft of folders.toml – written by tools/describe-folders with {model}, {today}.
+# Read every line, correct it, add year patterns and copy_when where needed
+# (docs/folders.example.toml), delete folders sort should not file into,
+# then save the file as folders.toml next to this one.
+# Entries from folders.toml are taken over unchanged.
 """
 
-def write_folders(path: Path, folders):
-    """Whole file, atomically; generated keys in a fixed order, unknown (hand-added) keys after them."""
-    lines = [HEADER]
-    for label in sorted(folders):
-        e = folders[label]
-        lines.append(f"[folder.{toml_str(label)}]")
-        keys = [k for k in GENERATED_KEYS if k in e] + sorted(k for k in e if k not in GENERATED_KEYS)
-        for k in keys:
-            if isinstance(e[k], dict):
-                raise TypeError(f"{label}.{k}: nested tables are not written")
-            key = k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else toml_str(k)
-            lines.append(f"{key} = {toml_value(e[k])}")
+def write_draft(path: Path, review, kept, results, model, all_paths):
+    """The whole draft, atomically, folders in path order."""
+    lines = [HEADER.format(model=model, today=date.today().isoformat()).rstrip("\n")]
+    if review:
+        lines.append(f"review = {q(review)}")
+    for p in sorted(set(kept) | set(results), key=str.casefold):
         lines.append("")
+        if p in kept:
+            if p not in all_paths:
+                lines.append("# from folders.toml – folder not found in the archive")
+            lines += entry_lines(kept[p])
+            continue
+        r = results[p]
+        st = r["status"]
+        seen = Counter(r.get("examples") or []).most_common(3)
+        facts = "; ".join(f + (f" ({n}×)" if n > 1 else "") for f, n in seen)
+        if st == "described":
+            lines.append(f"# {r['documents']} documents" + (f", read: {facts}" if facts else ""))
+            if len(r["description"].split()) > MAX_WORDS:
+                lines.append(f"# longer than {MAX_WORDS} words: shorten (every line goes into each sort prompt)")
+            lines += entry_lines({"path": p, "description": r["description"]})
+        else:
+            lines.append(f"# TODO {st}: {r.get('note', '')} – describe by hand or delete")
+            if facts:
+                lines.append(f"# read: {facts}")
+            lines += entry_lines({"path": p})
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(lines), encoding="utf-8")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def budget(path: Path, chars: int):
+    """Tokens sort's prompt would need with this draft (as llm.Model.prepare estimates); None if unreadable."""
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        cfg = folders.Folders([folders.Folder(path=e["path"], description=e.get("description", ""),
+                                              copy_when=e.get("copy_when", "")) for e in raw.get("folder", [])])
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+        return None
+    system = llm.system_prompt(*cfg.listing())
+    return (len(system) + chars + 200) // llm.CHARS_PER_TOKEN + llm.ANSWER_TOKENS
+
+
+# ----------------------------------------------------------------- State between runs
+def read_cache(path: Path):
+    if not path.exists():
+        return {"facts": {}, "folders": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert isinstance(data.get("facts"), dict) and isinstance(data.get("folders"), dict)
+        return data
+    except (ValueError, AssertionError, AttributeError, UnicodeDecodeError):
+        print(f"Warning: {path} unreadable, starting from scratch.", file=sys.stderr)
+        return {"facts": {}, "folders": {}}
+
+
+def write_cache(path: Path, data):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
 
 
 # ----------------------------------------------------------------- Run
-def main():
+def options():
+    d = llm.DEFAULTS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path)
     ap.add_argument("--inbox", type=Path, default=None, help="inbox folder (default <archive>/Inbox)")
-    ap.add_argument("--out", type=Path, default=None, help=f"result file (default <inbox>/.ordnig/{FOLDERS})")
-    ap.add_argument("--ollama", default="http://localhost:11434", help="Ollama URL (default http://localhost:11434)")
-    ap.add_argument("--model", default="qwen3:14b", help="model (default qwen3:14b)")
-    ap.add_argument("--samples", type=int, default=8, help="example documents per folder (default 8)")
+    ap.add_argument("--out", type=Path, default=None, help=f"draft (default <inbox>/.ordnig/{DRAFT})")
+    ap.add_argument("--ollama-url", default=os.environ.get("ORDNIG_OLLAMA_URL") or "http://localhost:11434",
+                    help="Ollama server (env ORDNIG_OLLAMA_URL, default http://localhost:11434)")
+    ap.add_argument("--model", default=os.environ.get("ORDNIG_MODEL") or llm.MODEL,
+                    help=f"model, best the one sort uses (env ORDNIG_MODEL, default {llm.MODEL})")
+    ap.add_argument("--samples", type=int, default=8, help="documents read per folder (default 8)")
     ap.add_argument("--min-docs", type=int, default=3, help="fewer documents with text: too_few (default 3)")
-    ap.add_argument("--chars", type=int, default=1500, help="characters per text excerpt (default 1500)")
-    ap.add_argument("--num-ctx", type=int, default=8192, help="model context in tokens (default 8192)")
-    ap.add_argument("--temperature", type=float, default=0.1, help="default 0.1")
-    ap.add_argument("--language", default="German", help="language of the descriptions (default German)")
+    ap.add_argument("--chars", type=int, default=d["chars"],
+                    help=f"characters of a document the model reads (default {d['chars']}, as sort)")
+    ap.add_argument("--num-ctx", type=int, default=d["num_ctx"],
+                    help=f"context in tokens, also checked for sort's prompt (default {d['num_ctx']})")
+    ap.add_argument("--timeout", type=int, default=d["timeout"], help=f"seconds per call (default {d['timeout']})")
+    ap.add_argument("--language", default="German", help="language of facts and descriptions (default German)")
     ap.add_argument("--only", action="append", default=[], metavar="PATTERN",
                     help="only folders matching this pattern (fnmatch, e.g. 'documents/20_*'); repeatable")
-    ap.add_argument("--missing-only", action="store_true",
-                    help="keep entries that are already described (continue an interrupted run)")
-    ap.add_argument("--timeout", type=int, default=900, help="seconds per Ollama call (default 900)")
-    ap.add_argument("--lang", default="deu+eng", help="Tesseract languages for reading (default deu+eng)")
-    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="parallel readers")
-    ap.add_argument("--archive-changed", action="store_true",
-                    help="many documents are gone on purpose (archive reorganised): read anyway")
+    ap.add_argument("--again", action="store_true",
+                    help="describe the selected folders again (facts already read are reused)")
     args = ap.parse_args()
-    for name in ("samples", "min_docs", "chars", "num_ctx", "timeout", "jobs"):
-        if getattr(args, name) < 1:
-            state.stop(f"--{name.replace('_', '-')} must be at least 1")
+    for name, low in (("samples", 1), ("min_docs", 1), ("chars", 100), ("num_ctx", 512), ("timeout", 1)):
+        if getattr(args, name) < low:
+            ap.error(f"--{name.replace('_', '-')}: at least {low}")
+    return args
 
+
+def main():
+    args = options()
     root = args.root.resolve()
     if not root.is_dir():
         state.stop(f"Archive missing: {root}")
     sort.check_mounts(root)
     ostate = state.State(root, args.inbox).open()           # lock: no sort at the same time
-    out = args.out or ostate.dir / FOLDERS
-    existing = read_folders(out)
-    client = Ollama(args.ollama, args.model, args.timeout)
-    client.check()
-    cfg = sort.load_config(ostate.rules, root)
+    out = args.out or ostate.dir / DRAFT
+    cache_path = ostate.dir / CACHE
+    review, kept = read_existing(ostate.folders)
+    client = Ollama(args.ollama_url, args.model, args.timeout, args.num_ctx)
     t0 = time.monotonic()
+    report.progress(f"Loading {args.model} …")
+    try:
+        client.prepare()
+    except llm.LLMError as e:
+        state.stop(f"Ollama at {args.ollama_url}: {e}\nStart it (tools/describe-folders/README.md) or pass --ollama-url.")
 
-    report.progress("Reading archive …")
-    docs, _ = sort.learn(root, ostate.inbox, cfg, ostate.texts, args.lang, args.jobs, args.archive_changed)
-    by_label = defaultdict(list)
-    for d in docs:
-        by_label[d["label"]].append(d)
-    folders = survey(root, ostate.inbox, cfg["ignore"])
-    labels = sorted(folders)
-    todo = [l for l in labels if not args.only or any(fnmatch.fnmatchcase(l, p) for p in args.only)]
+    report.progress("Listing folders …")
+    found = survey(root, ostate.inbox)
+    paths = sorted(found)
+    todo = [p for p in paths if p not in kept and (not args.only or any(fnmatch.fnmatchcase(p, x) for x in args.only))]
+    cache = read_cache(cache_path)
+    results = {p: r for p, r in cache["folders"].items() if p in found and p not in kept}
+    fact_system = FACT_SYSTEM.format(language=args.language)
+    desc_system = DESC_SYSTEM.format(language=args.language, words=MAX_WORDS // 2)
+    counts, gpu = Counter(), None
 
-    result = {}
-    for label, e in existing.items():          # reviewed always stays; others outside this run too
-        if e.get("reviewed") is True or (label in folders and label not in todo):
-            result[label] = e
-    gone = sorted(l for l, e in existing.items() if l not in folders and e.get("reviewed") is True)
+    def save():
+        cache["folders"] = results
+        write_cache(cache_path, cache)
+        write_draft(out, review, kept, results, args.model, set(found))
 
-    system = SYSTEM.format(language=args.language)
-    today = date.today().isoformat()
-    counts = defaultdict(int)
-    gpu = None
-    for i, label in enumerate(todo, 1):
-        old = existing.get(label, {})
-        if old.get("reviewed") is True:
-            counts["reviewed (kept)"] += 1
+    for i, p in enumerate(todo, 1):
+        old = results.get(p)
+        if old and not args.again and old.get("model") == args.model and old["status"] in ("described", "empty"):
+            counts["already done (kept)"] += 1
             continue
-        if args.missing_only and old.get("status") == "described":
-            result[label] = old; counts["already described (kept)"] += 1
-            continue
-        mine = by_label.get(label, [])
-        entry = {"status": "", "reviewed": False, "documents": folders[label]["documents"], "with_text": len(mine)}
-        if not entry["documents"]:
-            entry.update(status="empty", note="no documents")
-        elif len(mine) < args.min_docs:
-            entry.update(status="too_few", note=f"{len(mine)} of {entry['documents']} documents with text, "
-                                                f"{args.min_docs} needed (scans: ordnig run adds OCR text)")
+        docs = found[p]
+        r = {"status": "", "documents": len(docs), "model": args.model, "generated": date.today().isoformat()}
+        if not docs:
+            r.update(status="empty", note="no documents")
         else:
-            report.progress(f"Describing {i}/{len(todo)}: {label}")
-            sample = pick(mine, args.samples, root, label)
-            years = sorted({year_of_doc(d["rel"], root) for d in mine} - {""})
-            per_doc = excerpt_chars(len(sample), args.chars, args.num_ctx)
-            user = prompt(label, sample, entry["documents"], len(mine), years, neighbours(label, labels), per_doc)
-            entry["examples"] = [shown_name(d, label) for d in sample]
+            report.progress(f"Reading {i}/{len(todo)}: {p}")
             try:
-                desc, typ, nh = describe(client, system, user, args.temperature, args.num_ctx)
-                entry.update(status="described", description=desc, typical_documents=typ, not_here=nh)
-            except Failed as err:
-                entry.update(status="error", note=f"no usable answer: {err}")
-            entry.update(model=args.model, generated=today)
-            if gpu is None and entry["status"] == "described":
+                facts = facts_for(spread(docs, root, p), args.samples, root, client, fact_system, args.chars,
+                                  cache["facts"], args.model, sort.migrate.DEFAULT_LANG)
+                r["examples"] = [fact_line(f) for f in facts]
+                if len(facts) < args.min_docs:
+                    r.update(status="too_few", note=f"{len(facts)} of {len(docs)} documents with text, {args.min_docs} needed "
+                                                    f"(scans: ordnig run adds OCR text)")
+                else:
+                    report.progress(f"Describing {i}/{len(todo)}: {p}")
+                    years = sorted({year_of_doc(d, root) for d in docs} - {""}) if YEAR in p else []
+                    user = desc_prompt(p, neighbours(p, paths), len(docs), facts, years)
+                    r.update(status="described", description=clean(ask(client, desc_system, user, DESC_SCHEMA)["description"]))
+                    if not r["description"]:
+                        r.update(status="error", note="empty description")
+            except llm.LLMError as e:
+                r.update(status="error", note=f"no usable answer: {e}")
+            if gpu is None and r["status"] == "described":
                 gpu = client.gpu_share()
                 if gpu is not None and gpu < 0.99:
                     print(f"\nWarning: only {gpu:.0%} of {args.model} is on the GPU, the rest runs on the CPU "
-                          f"(slow). Try --num-ctx 4096 or a smaller model (qwen3:8b).", file=sys.stderr)
-        counts[entry["status"]] += 1
-        result[label] = entry
-        write_folders(out, result)                     # after every folder: an interruption keeps the rest
+                          f"(slow). Try --num-ctx 4096.", file=sys.stderr)
+        counts[r["status"]] += 1
+        results[p] = r
+        save()                                             # after every folder: an interruption keeps the rest
     report.progress_done()
-    write_folders(out, result)
+    save()
 
-    rows = [("Folders (classes)", len(labels)), ("In this run", len(todo))]
-    rows += [(f"  {k}", counts[k]) for k in (*STATUSES, "reviewed (kept)", "already described (kept)") if counts[k]]
-    if gone:
-        rows.append(("Reviewed, folder gone (kept)", len(gone)))
-    notes = [f"Model {args.model} at {args.ollama}" + (f", {gpu:.0%} on the GPU" if gpu is not None else ""),
-             f"Written: {out}", f"Run time {report.duration(time.monotonic() - t0)}"]
-    notes += [f"Reviewed, but the folder is gone: {l}" for l in gone]
+    need = budget(out, args.chars)
+    rows = [("Folders in the archive", len(paths)), ("  from folders.toml (kept)", sum(p in kept for p in paths)),
+            ("In this run", len(todo))]
+    rows += [(f"  {k}", counts[k]) for k in (*STATUSES, "already done (kept)") if counts[k]]
+    rows += [None, ("Sort prompt with this draft (tokens)", f"~{need} of {args.num_ctx}" if need else "?")]
+    notes = [f"Model {args.model} at {args.ollama_url}" + (f", {gpu:.0%} on the GPU" if gpu is not None else ""),
+             f"Draft: {out}", f"Run time {report.duration(time.monotonic() - t0)}"]
+    if need and need > args.num_ctx:
+        notes.append(f"Too long for sort's --num-ctx {args.num_ctx}: shorten descriptions or raise --num-ctx for sort.")
+    notes += [f"In folders.toml, but the folder is gone: {p}" for p in sorted(set(kept) - set(found))]
     report.console_table("Folder descriptions", rows, notes)
     return state.ERROR if counts["error"] else state.OK
 
