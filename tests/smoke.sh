@@ -96,15 +96,17 @@ soffice --headless --convert-to pdf konto*.txt vers*.txt neu.txt jahr.txt >/dev/
 mv konto*.pdf "$S/Bank/2025/"; mv vers*.pdf "$S/Versicherung/"
 cp neu.pdf "$S/Inbox/auszug.pdf"
 cp jahr.pdf "$S/Inbox/beitrag.pdf"
-cat > "$S/Inbox/.ordnig/folders.yaml" <<'EOF'
-folders:
-  - path: Bank/{year}
-    description: Kontoauszüge der Bank
-  - path: Versicherung
-    description: Hausrat
-  - path: Steuer/{year}
-    description: Steuerbescheide
-    copy_when: Jahresbeiträge von Versicherungen
+cat > "$S/Inbox/.ordnig/folders.toml" <<'EOF'
+[[folder]]
+path = "Bank/{year}"
+description = "Kontoauszüge der Bank"
+[[folder]]
+path = "Versicherung"
+description = "Hausrat"
+[[folder]]
+path = "Steuer/{year}"
+description = "Steuerbescheide"
+copy_when = "Jahresbeiträge von Versicherungen"
 EOF
 # no model in CI: a fake Ollama speaks the same HTTP API (tests/fake_ollama.py)
 python3 -I "$TESTS/fake_ollama.py" "$W/ollama.port" &

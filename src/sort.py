@@ -5,17 +5,17 @@ sort.py – files incoming mail from the inbox into the archive.
 For every file in the inbox (<archive>/Inbox or --inbox), one after the other:
   1. Read the text: PDF (no text: OCR), image (OCR), Office/ODF, e-mail (.eml), text.
   2. A local language model (Ollama, see llm.py) gets the file name, the start of the text and
-     the folders described in <inbox>/.ordnig/folders.yaml; it picks one folder and the copy
+     the folders described in <inbox>/.ordnig/folders.toml; it picks one folder and the copy
      folders whose copy_when condition the document matches (e.g. the tax year).
   3. {year} in a folder: the year comes from the newest date in the document or the folder's
      year pattern.
-  4. Unreadable, no text, no answer, an answer outside folders.yaml, confidence below
+  4. Unreadable, no text, no answer, an answer outside folders.toml, confidence below
      --confidence, no year for {year} or already filed: <inbox>/_Review/ (configurable).
 
 Without --apply only a preview (the suggestions are in the report). --eval asks the model about
 documents already in the archive and shows how often it would have been right.
 Everything that stays between runs lives in <inbox>/.ordnig/ (the container may run on any
-machine): folders.yaml, sort-log.csv (every filing with --apply), version.json (format version)
+machine): folders.toml, sort-log.csv (every filing with --apply), version.json (format version)
 and lock (one run at a time).
 Exit codes: see state.py (0 ok, 1 file errors, 2 call/setup, 3 locked, 4 review folder not empty).
 Files are moved, never overwritten or deleted; across drives they are first copied and
@@ -193,7 +193,7 @@ def decide(path: Path, cfg, model, lang, today, confidence):
 
 # ----------------------------------------------------------------- Evaluating on the archive
 def examples(root: Path, cfg):
-    """[(folder path as in folders.yaml, [versions of one document, best text first])] for the
+    """[(folder path as in folders.toml, [versions of one document, best text first])] for the
     documents already filed in the described folders ({year}: every year folder below)."""
     out = []
     for p in cfg.paths:
@@ -431,7 +431,7 @@ def main():
     t0 = time.monotonic()
     model = llm.Model(args.ollama_url, args.model, cfg, chars=args.chars, timeout=args.timeout,
                       num_ctx=args.num_ctx)
-    about = [("Folders (folders.yaml)", len(cfg.paths)), ("  with copy_when", len(cfg.copy_paths)),
+    about = [("Folders (folders.toml)", len(cfg.paths)), ("  with copy_when", len(cfg.copy_paths)),
              ("Model", args.model), ("Confidence from", f"{args.confidence:.2f}")]
     notes = [f"Folders: {ostate.folders}", f"Ollama: {args.ollama_url}"]
 

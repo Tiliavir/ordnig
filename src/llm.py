@@ -143,7 +143,7 @@ def parse(content, paths, copy_paths):
         raise LLMError(f"answer without {', '.join(missing)}")
     folder, copies, conf, reason = data["folder"], data["copies"], data["confidence"], data["reason"]
     if folder not in paths:
-        raise LLMError(f"folder not in folders.yaml: {folder!r}")
+        raise LLMError(f"folder not in folders.toml: {folder!r}")
     if not isinstance(copies, list) or any(c not in copy_paths for c in copies):
         raise LLMError(f"copy to a folder without copy_when: {copies!r}")
     if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1:

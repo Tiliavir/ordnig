@@ -26,7 +26,7 @@ Options for run (passed to the converter):
   -j N               files in parallel (default: number of CPUs)
   --inbox PATH       inbox (default $SRC/Inbox)
 
-Options for sort (folders described in <inbox>/.ordnig/folders.yaml):
+Options for sort (folders described in <inbox>/.ordnig/folders.toml):
   --apply            really move the files (otherwise preview)
   --eval             ask the model about filed documents: how often would it be right?
   --inbox PATH       inbox (default $SRC/Inbox)
@@ -39,10 +39,10 @@ Options for sort (folders described in <inbox>/.ordnig/folders.yaml):
   --num-ctx 8192     context of the model in tokens
 
 Exit codes: 0 done · 1 errors in single files (sort, run) or changed/missing files
-(verify) · 2 wrong call or setup (not mounted, read-only, bad folders.yaml, Ollama or
+(verify) · 2 wrong call or setup (not mounted, read-only, bad folders.toml, Ollama or
 model missing, data from a newer or older version) · 3 another run holds the lock · 4 sort: files wait in the review folder
 
-State between runs (folders.yaml, logs, checksums, lock) lives in <inbox>/.ordnig/
+State between runs (folders.toml, logs, checksums, lock) lives in <inbox>/.ordnig/
 (inbox: $SRC/Inbox or --inbox; run and sort need it to exist).
 
 Mounts: archive -> $SRC, reports -> $OUT

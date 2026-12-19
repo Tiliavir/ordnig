@@ -1,18 +1,16 @@
 """
 folders.py – the folders `sort` may file into, as the owner describes them in
-<inbox>/.ordnig/folders.yaml (example: docs/folders.example.yaml).
+<inbox>/.ordnig/folders.toml (example: docs/folders.example.toml).
 
 Owns everything about that file: reading it strictly, the folder list for the model, and turning
 the folder the model chose into a path in the archive. {year} (only as the last folder) becomes
 the year from the folder's `year` pattern or the newest date in the text; copies always take the
 newest date (the pattern describes letters filed in that folder, not the copied ones).
 """
-import re
+import re, tomllib
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-
-import yaml
 
 REVIEW = "_Review"        # default review folder in the inbox
 YEAR = "{year}"
@@ -63,40 +61,23 @@ def _fill(path, year, what):
     return path.replace(YEAR, str(y))
 
 
-# ----------------------------------------------------------------- Reading folders.yaml
-class _StrictLoader(yaml.SafeLoader):
-    """YAML without silently overwritten keys."""
-
-def _mapping(loader, node, deep=False):
-    seen = set()
-    for key_node, _ in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in seen:
-            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
-        seen.add(key)
-    return loader.construct_mapping(node, deep)
-
-_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
-
-
+# ----------------------------------------------------------------- Reading folders.toml
 def load(path: Path, root: Path):
-    """Reads folders.yaml strictly: unknown keys, broken patterns, missing folders are errors,
-    all listed at once (SystemExit, exit code 2)."""
-    old = path.with_name("rules.toml")
-    if old.exists():
-        raise SystemExit(f"{old} is no longer read (since 0.10): describe the folders in {path.name} "
-                         f"(example: docs/folders.example.yaml) and move rules.toml away.")
+    """Reads folders.toml strictly: unknown keys, broken patterns, missing folders are errors,
+    all listed at once (SystemExit, exit code 2). TOML itself refuses duplicate keys."""
+    for old, since in (("rules.toml", "0.10"), ("folders.yaml", "0.11")):
+        if path.with_name(old).exists():
+            raise SystemExit(f"{path.with_name(old)} is no longer read (since {since}): describe the folders "
+                             f"in {path.name} (example: docs/folders.example.toml) and move {old} away.")
     if not path.exists():
         raise SystemExit(f"{path} missing: describe the archive's folders there "
-                         f"(example: docs/folders.example.yaml).")
+                         f"(example: docs/folders.example.toml).")
     try:
-        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
-    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise SystemExit(f"{path}: {e}")
-    if not isinstance(raw, dict):
-        raise SystemExit(f"{path}: keys review and folders expected")
     review, found, errors = REVIEW, [], []
-    unknown = set(raw) - {"review", "folders"}
+    unknown = set(raw) - {"review", "folder"}
     if unknown:
         errors.append(f"unknown keys: {', '.join(sorted(map(str, unknown)))}")
     if "review" in raw:
@@ -105,21 +86,21 @@ def load(path: Path, root: Path):
             errors.append("review: folder name expected (no / and no leading dot)")
         else:
             review = val.strip()
-    folders = raw.get("folders")
+    folders = raw.get("folder")
     if not (isinstance(folders, list) and folders):
-        errors.append("folders: list of folders expected (- path: …)")
+        errors.append("[[folder]] tables expected (path = …)")
         folders = []
     seen = set()
     for i, f in enumerate(folders, 1):
         if not isinstance(f, dict):
-            errors.append(f"folder {i}: path, description … expected"); continue
+            errors.append(f"folder {i}: [[folder]] table with path, description … expected"); continue
         p = f.get("path")
         where = f"folder {i}" + (f" ({p})" if isinstance(p, str) else "")
         unknown = set(f) - KEYS
         if unknown:
             errors.append(f"{where}: unknown keys: {', '.join(sorted(map(str, unknown)))}")
         if not (isinstance(p, str) and p.strip("/").strip()):
-            errors.append(f"{where}: path missing (a text, quoted if it is a number)"); continue
+            errors.append(f"{where}: path missing (a quoted text)"); continue
         p = p.strip("/").strip()
         if p.casefold() in seen:
             errors.append(f"{where}: listed twice")

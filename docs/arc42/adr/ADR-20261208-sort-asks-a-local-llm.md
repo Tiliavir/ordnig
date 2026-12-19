@@ -7,7 +7,7 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
 
 ## Decision
 
-1. **The owner describes the folders:** `<inbox>/.ordnig/folders.yaml` lists every folder
+1. **The owner describes the folders:** `<inbox>/.ordnig/folders.toml` lists every folder
    `sort` may file into, each with an optional `description`, `year` pattern and `copy_when`
    (documents that need a copy there too). Required; the archive is no longer read to learn.
 2. **A language model decides:** for each inbox file the model gets the file name, the first
@@ -18,7 +18,7 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
    to ordnig ([`compose.yaml`](../../../compose.yaml)); URL and model are options, so a
    bigger model on another machine needs no code change. Only ordnig's own HTTP client
    (stdlib `urllib`) talks to it.
-4. **Checked, not trusted:** a folder or copy outside `folders.yaml`, a broken answer, an
+4. **Checked, not trusted:** a folder or copy outside `folders.toml`, a broken answer, an
    error, a timeout or a confidence below `--confidence` (default 0.7) sends the file to the
    review folder with the reason and the model's suggestion. Ollama unreachable or the model
    missing stops the run (exit 2) before the first file.
@@ -51,7 +51,8 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
 
 ## Consequences
 
-- New dependency PyYAML (`python3-yaml`) for `folders.yaml`; unit tests need it too.
+- The folder file is TOML (`folders.toml`, stdlib `tomllib`, like the rules file before it). 0.10
+  read `folders.yaml`, which needed PyYAML for no gain; since 0.11 TOML.
 - Speed is bounded by the model: a few seconds per document on a CPU, sequentially. The
   folder list goes first in every prompt, so Ollama reuses it between documents.
 - A long folder list needs a larger `--num-ctx`; ordnig estimates the size and stops (exit 2)

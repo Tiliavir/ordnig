@@ -5,8 +5,8 @@
 | Archive | The owner's files: one or more mounts below `/archive`. |
 | Inbox | Folder for new documents of any format; default `Inbox`, configurable (`--inbox`). |
 | `_Review` | Folder in the inbox for files `sort` did not file, each with a reason in the report; configurable. |
-| `.ordnig` | State folder in the inbox (`folders.yaml`, logs, checksums, lock, version). |
-| `folders.yaml` | The owner's description of the folders `sort` may file into. |
+| `.ordnig` | State folder in the inbox (`folders.toml`, logs, checksums, lock, version). |
+| `folders.toml` | The owner's description of the folders `sort` may file into. |
 | Ollama | Runtime for local language models; `sort` asks it over HTTP. |
 | Confidence | The model's own rating (0–1) of its folder choice; below `--confidence` → review. |
 | `{year}` | Placeholder for a year folder in a target path. |
