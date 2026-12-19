@@ -16,7 +16,7 @@ never searched for. Writers stop (exit 2) when the inbox is missing
 
 | File | Written by | Content |
 | --- | --- | --- |
-| `folders.yaml` | owner | folders `sort` may file into: description, year pattern, copy condition; review folder |
+| `folders.toml` | owner | folders `sort` may file into: description, year pattern, copy condition; review folder |
 | `sort-log.csv` | `sort --apply` | every filed file (with SHA-256), copy and review decision |
 | `run-log.csv` | `run` | every conversion; newest row per file wins |
 | `manifest.sha256` | `run`, first `check` | checksum baseline for `verify` (`sha256sum` format) |
@@ -39,7 +39,7 @@ mount point ([ADR](adr/ADR-20261117-state-folder.md)).
 | ---: | --- |
 | 0 | done |
 | 1 | errors in single files (`sort`, `run`), changed or missing files (`verify`), crash |
-| 2 | wrong call or setup: not mounted, inbox missing, read-only, tools missing, bad `folders.yaml`, Ollama not reachable or model missing, state of another format |
+| 2 | wrong call or setup: not mounted, inbox missing, read-only, tools missing, bad `folders.toml`, Ollama not reachable or model missing, state of another format |
 | 3 | another run holds the lock |
 | 4 | `sort` done, but files wait in the review folder |
 
@@ -47,11 +47,11 @@ mount point ([ADR](adr/ADR-20261117-state-folder.md)).
 ## Mount guard
 
 `sort` stops (exit 2) when the archive or a top-level mount point is empty: an unmounted
-share looks like that. Every folder in `folders.yaml` must exist, too.
+share looks like that. Every folder in `folders.toml` must exist, too.
 
 ## Classification (`sort`)
 
-- Classes = the folders in `folders.yaml` ([example](../folders.example.yaml)), `{year}` as
+- Classes = the folders in `folders.toml` ([example](../folders.example.toml)), `{year}` as
   the last folder for year folders. The model sees only path and `description`.
 - Model: Ollama `/api/chat`, temperature 0, answer forced into a JSON schema whose `folder`
   and `copies` are enums of the listed folders; `reason` comes first. `think: false` for

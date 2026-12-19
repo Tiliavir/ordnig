@@ -5,7 +5,7 @@ Exit codes (for cron, systemd and scripts):
   0  all done
   1  errors in single files (read the report) or crash
   2  wrong call or setup: archive/inbox missing or not mounted, read-only, tools missing,
-     bad folders.yaml, Ollama or model missing, data from a newer or older version
+     bad folders.toml, Ollama or model missing, data from a newer or older version
   3  another run is using the same .ordnig folder right now
   4  sort: done, but files wait in the review folder
   (bit rot check: 1 if files changed or are missing)
@@ -27,7 +27,7 @@ INBOX, STATE = "Inbox", ".ordnig"
 FORMAT = 2               # layout of the .ordnig folders; +1 on every incompatible change
 MIGRATIONS = {}          # {old version: function(folder, archive)} lifts a folder by one version
 # The files of the state folder (see docs/arc42/08-concepts.md)
-FOLDERS, BASELINE = "folders.yaml", "manifest.sha256"
+FOLDERS, BASELINE = "folders.toml", "manifest.sha256"
 RUN_LOG, SORT_LOG = "run-log.csv", "sort-log.csv"
 RUN_FIELDS = ["source", "action", "target", "status", "pdfa", "note", "time", "seconds"]
 RUN_PATHS = ("source", "target")          # stored relative to the archive
@@ -78,7 +78,7 @@ def check_old_names(folder: Path):
     old = [n for n in OLD_NAMES if (folder / n).exists()]
     if old:
         stop(f"{folder} was written by a German ordnig version ({', '.join(old)}).\n"
-             f"Its state is not migrated: move {folder} away; folders go to folders.yaml.")
+             f"Its state is not migrated: move {folder} away; folders go to folders.toml.")
 
 
 def lock(path: Path):
@@ -319,7 +319,7 @@ def stop(msg, code=SETUP):
 
 
 def run(main):
-    """Runs main(); sys.exit("text") (missing archive, bad folders.yaml …) becomes exit code 2."""
+    """Runs main(); sys.exit("text") (missing archive, bad folders.toml …) becomes exit code 2."""
     try:
         code = main()
     except SystemExit as e:

@@ -37,8 +37,8 @@ class Parse(unittest.TestCase):
     def test_invalid_answers(self):
         cases = {"not json": "not JSON", "[1]": "not a JSON object",
                  json.dumps({"folder": "Bank/{year}"}): "without reason, copies, confidence",
-                 answer(folder="Urlaub"): "folder not in folders.yaml",
-                 answer(folder="Bank/2026"): "folder not in folders.yaml",       # a year is not a folder
+                 answer(folder="Urlaub"): "folder not in folders.toml",
+                 answer(folder="Bank/2026"): "folder not in folders.toml",       # a year is not a folder
                  answer(copies=["Versicherung"]): "without copy_when",
                  answer(copies="Steuer/{year}"): "without copy_when",
                  answer(confidence=1.5): "confidence",
@@ -143,7 +143,7 @@ class Model(unittest.TestCase):
                          ((200, [1]), "no JSON object"),
                          ((200, {"error": "x"}), "response without message"),
                          ((200, reply(answer(), done_reason="length")), "answer cut off"),
-                         ((200, reply(answer(folder="Urlaub"))), "not in folders.yaml")):
+                         ((200, reply(answer(folder="Urlaub"))), "not in folders.toml")):
             self.respond["/api/chat"] = rep
             with self.subTest(msg=msg):
                 self.assertIn(msg, self.error(lambda: self.model().ask("a.pdf", "text")))

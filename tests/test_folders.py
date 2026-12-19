@@ -1,4 +1,4 @@
-"""Unit tests for src/folders.py: reading folders.yaml and placing a chosen folder in the archive."""
+"""Unit tests for src/folders.py: reading folders.toml and placing a chosen folder in the archive."""
 import importlib.util, re, tempfile, unittest
 from datetime import date
 from pathlib import Path
@@ -35,33 +35,38 @@ class Text(unittest.TestCase):
         self.assertIsNone(folders.year_of("Bescheid vom 03.11.2026", TODAY, rx))
 
 
-FOLDERS_YAML = """
-review: _Prüfen
-folders:
-  - path: Bank/{year}
-    description: Kontoauszüge und Dividenden der DKB
-  - path: Versicherung
-  - path: /Steuer/{year}/
-    description: Steuerbescheide
-    year: 'Veranlagungszeitraum (\\d{4})'
-    copy_when: Jahresrechnungen von Versicherungen, Dividendenabrechnungen
+FOLDERS_TOML = """
+review = "_Prüfen"
+
+[[folder]]
+path = "Bank/{year}"
+description = "Kontoauszüge und Dividenden der DKB"
+
+[[folder]]
+path = "Versicherung"
+
+[[folder]]
+path = "/Steuer/{year}/"
+description = "Steuerbescheide"
+year = 'Veranlagungszeitraum (\\d{4})'
+copy_when = "Jahresrechnungen von Versicherungen, Dividendenabrechnungen"
 """
 
 
 class Archive(Tmp):
-    """An archive with the folders of FOLDERS_YAML."""
+    """An archive with the folders of FOLDERS_TOML."""
     def setUp(self):
         super().setUp()
         for d in ("Bank", "Versicherung", "Steuer"): (self.root / d).mkdir()
 
     def cfg(self, text):
-        self.put("Inbox/.ordnig/folders.yaml", text)
-        return folders.load(self.root / "Inbox/.ordnig/folders.yaml", self.root)
+        self.put("Inbox/.ordnig/folders.toml", text)
+        return folders.load(self.root / "Inbox/.ordnig/folders.toml", self.root)
 
 
 class Load(Archive):
     def test_reads_folders(self):
-        cfg = self.cfg(FOLDERS_YAML)
+        cfg = self.cfg(FOLDERS_TOML)
         self.assertEqual(cfg.review, "_Prüfen")
         self.assertEqual([f.path for f in cfg.all], ["Bank/{year}", "Versicherung", "Steuer/{year}"])
         tax = cfg.all[2]
@@ -70,49 +75,56 @@ class Load(Archive):
         self.assertEqual((cfg.all[1].description, cfg.all[1].year), ("", None))
 
     def test_review_folder_default(self):
-        self.assertEqual(self.cfg("folders:\n  - path: Bank/{year}\n").review, "_Review")
+        self.assertEqual(self.cfg('[[folder]]\npath = "Bank/{year}"\n').review, "_Review")
 
     def test_missing_file_and_old_rules_stop(self):
         with self.assertRaises(SystemExit) as e:
-            folders.load(self.root / "Inbox/.ordnig/folders.yaml", self.root)
-        self.assertIn("folders.yaml missing", str(e.exception))
+            folders.load(self.root / "Inbox/.ordnig/folders.toml", self.root)
+        self.assertIn("folders.toml missing", str(e.exception))
         self.put("Inbox/.ordnig/rules.toml", "[[rule]]")
         with self.assertRaises(SystemExit) as e:
-            self.cfg(FOLDERS_YAML)
+            self.cfg(FOLDERS_TOML)
         self.assertIn("rules.toml is no longer read", str(e.exception))
 
     def test_strict_errors_listed_together(self):
         with self.assertRaises(SystemExit) as e:
-            self.cfg("typo: 1\nreview: a/b\nfolders:\n"
-                     "  - path: not/there\n"
-                     "  - path: Bank\n    year: '(\\d{4})'\n    colour: red\n"
-                     "  - path: Versicherung\n  - path: versicherung\n"
-                     "  - path: 2024\n"
-                     "  - path: Steuer/{year}\n    year: 'no group'\n    copy_when: ''\n"
-                     "  - path: '{year}/Bank'\n")
+            self.cfg('typo = 1\nreview = "a/b"\n'
+                     '[[folder]]\npath = "not/there"\n'
+                     '[[folder]]\npath = "Bank"\nyear = \'(\\d{4})\'\ncolour = "red"\n'
+                     '[[folder]]\npath = "Versicherung"\n[[folder]]\npath = "versicherung"\n'
+                     '[[folder]]\npath = 2024\n'
+                     '[[folder]]\npath = "Steuer/{year}"\nyear = \'no group\'\ncopy_when = ""\n'
+                     '[[folder]]\npath = "{year}/Bank"\n')
         msg = str(e.exception)
         for part in ("unknown keys: typo", "review:", "folder missing: not/there", "year set, but path contains no {year}",
                      "unknown keys: colour", "listed twice", "path missing", "needs a group", "copy_when must be a text",
                      "{year} only possible as the last folder"):
             self.assertIn(part, msg)
 
-    def test_duplicate_keys_and_empty_list_are_errors(self):
+    def test_duplicate_keys_broken_toml_and_no_folders_are_errors(self):
         with self.assertRaises(SystemExit) as e:
-            self.cfg("folders:\n  - path: Bank\n    path: Versicherung\n")
-        self.assertIn("duplicate key 'path'", str(e.exception))
+            self.cfg('[[folder]]\npath = "Bank"\npath = "Versicherung"\n')
+        self.assertIn("folders.toml", str(e.exception))
         with self.assertRaises(SystemExit) as e:
-            self.cfg("folders: []\n")
-        self.assertIn("list of folders expected", str(e.exception))
+            self.cfg('review = "_Review"\n')
+        self.assertIn("[[folder]] tables expected", str(e.exception))
         with self.assertRaises(SystemExit):
             self.cfg("- just a list")
+        with self.assertRaises(SystemExit) as e:
+            self.cfg('folder = ["Bank"]\n')
+        self.assertIn("[[folder]] table", str(e.exception))
 
-
+    def test_old_folders_yaml_stops(self):
+        self.put("Inbox/.ordnig/folders.yaml", "folders: []\n")
+        with self.assertRaises(SystemExit) as e:
+            self.cfg(FOLDERS_TOML)
+        self.assertIn("folders.yaml is no longer read (since 0.11)", str(e.exception))
 
 
 class Place(Archive):
     def setUp(self):
         super().setUp()
-        self.cfg = self.cfg(FOLDERS_YAML)
+        self.cfg = self.cfg(FOLDERS_TOML)
 
     def test_year_from_the_newest_date_or_the_folders_pattern(self):
         self.assertEqual(self.cfg.place("Bank/{year}", (), "Datum 03.11.2026", TODAY), ("Bank/2026", []))

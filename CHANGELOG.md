@@ -4,6 +4,17 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
+## [0.11.0] - 2026-12-19
+
+### Changed
+
+- **Breaking: the folder file is TOML**, `<inbox>/.ordnig/folders.toml`
+  ([example](docs/folders.example.toml)), read with the standard library (`tomllib`): one
+  `[[folder]]` table per folder with `path`, `description`, `year`, `copy_when`, and
+  `review = "…"` on top. A `folders.yaml` stops the run (exit 2) until it is moved away; no
+  migration before production: write the same entries as TOML.
+- The image no longer contains `python3-yaml`; the unit tests need only the standard library.
+
 ## [0.10.0] - 2026-12-08
 
 ### Changed

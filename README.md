@@ -47,7 +47,7 @@ docker run --rm -v /volume1/archive:/archive:ro -v "$PWD/report:/report" \
 `sort` files new documents from the inbox (`<archive>/Inbox`, or any folder with `--inbox`)
 into the archive. A local language model ([Ollama](https://ollama.com), CPU is enough) reads
 the start of each document and picks one of the folders you describe in
-`<inbox>/.ordnig/folders.yaml` ([example](docs/folders.example.yaml)); a folder can also ask
+`<inbox>/.ordnig/folders.toml` ([example](docs/folders.example.toml)); a folder can also ask
 for copies, e.g. into the tax year. Documents never leave your machine. Anything unsure, unreadable or
 without an answer goes to `<inbox>/_Review/` (configurable) with the model's suggestion in the report.
 

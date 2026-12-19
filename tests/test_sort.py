@@ -25,24 +25,26 @@ class Tmp(unittest.TestCase):
         return p
 
 
-FOLDERS_YAML = """
-review: _Prüfen
-folders:
-  - path: Bank/{year}
-  - path: Versicherung
-  - path: Steuer/{year}
-    year: 'Veranlagungszeitraum (\\\\d{4})'
-    copy_when: Jahresrechnungen
+FOLDERS_TOML = """
+review = "_Prüfen"
+[[folder]]
+path = "Bank/{year}"
+[[folder]]
+path = "Versicherung"
+[[folder]]
+path = "Steuer/{year}"
+year = 'Veranlagungszeitraum (\\d{4})'
+copy_when = "Jahresrechnungen"
 """
 
 
 class Archive(Tmp):
-    """An archive with the folders of FOLDERS_YAML (folders.yaml itself: test_folders.py)."""
+    """An archive with the folders of FOLDERS_TOML (folders.toml itself: test_folders.py)."""
     def setUp(self):
         super().setUp()
         for d in ("Bank", "Versicherung", "Steuer"): (self.root / d).mkdir()
-        self.put("Inbox/.ordnig/folders.yaml", FOLDERS_YAML)
-        self.config = sort.folders.load(self.root / "Inbox/.ordnig/folders.yaml", self.root)
+        self.put("Inbox/.ordnig/folders.toml", FOLDERS_TOML)
+        self.config = sort.folders.load(self.root / "Inbox/.ordnig/folders.toml", self.root)
 
 
 class Stub:
@@ -89,7 +91,7 @@ class Decide(Archive):
         self.assertEqual(r["target"], "Versicherung")
 
     def test_model_errors_go_to_review(self):
-        for err in ("no answer within 120 s", "folder not in folders.yaml: 'Urlaub'", "http://ollama:11434 not reachable"):
+        for err in ("no answer within 120 s", "folder not in folders.toml: 'Urlaub'", "http://ollama:11434 not reachable"):
             r = self.decide(sort.llm.LLMError(err), RV)
             self.assertEqual((r["target"], r["reason"], r["suggestion"]), (None, f"model: {err}", ""))
 

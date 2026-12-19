@@ -20,6 +20,6 @@ Status: Accepted (2026-11-24, proposed 2026-11-17)
 
 ## Point 1 superseded (2026-12-08)
 
-Copies come from `copy_when` in `folders.yaml`: the owner states the condition, the model
+Copies come from `copy_when` in `folders.toml`: the owner states the condition, the model
 decides per document ([ADR](ADR-20261208-sort-asks-a-local-llm.md)). Point 2 (recognised by
 content) stays.

@@ -22,7 +22,7 @@ in one module each, behind a small interface, and is tested there.
 | `check.py` | Read-only scan: format risk, structure checks, names, duplicates, checksums; `report.md`, `files.csv`, `duplicates.csv`, `manifest.sha256`; with `--verify` the bit-rot comparison. |
 | `migrate.py` | Plans and runs conversions (preview unless `--apply`), validates with veraPDF. |
 | `sort.py` | Reads the inbox files, asks the model, files them (`file_all`: moves, copies, review); `--eval` on filed documents. |
-| `folders.py` | Owns `folders.yaml`: reads it strictly, gives the model the folder list, turns the chosen folder into a path with `{year}` filled in (`place`). |
+| `folders.py` | Owns `folders.toml`: reads it strictly, gives the model the folder list, turns the chosen folder into a path with `{year}` filled in (`place`). |
 | `llm.py` | The model behind one small interface (`Model.prepare`, `Model.ask` → answer or `LLMError`); Ollama's HTTP API, prompt, schema and the answer check stay inside. `sort`'s tests replace `Model` as a whole. |
 | `state.py` | The only module that knows the files in `.ordnig`: finds the folder, opens it for writers (inbox present and writable, lock, format), reads and writes the conversion and filing logs, stores the checksum baseline, maps exit codes. |
 | `archive.py` | What belongs to the archive: the one walk without system folders and inbox; extensions and temp files read the same way everywhere. |

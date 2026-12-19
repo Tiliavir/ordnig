@@ -482,7 +482,7 @@ def main():
               "Marked ⧉ in the tree; all groups in `duplicates.csv`."]
     if copy_groups:
         L += ["", "### Intended duplicates", "", f"{num(len(copy_groups))} groups that `sort` filed several times "
-              "as copies (`copy_when` in `folders.yaml`). Marked ⎘ in the tree, in `duplicates.csv` with `intended = yes`.", ""]
+              "as copies (`copy_when` in `folders.toml`). Marked ⎘ in the tree, in `duplicates.csv` with `intended = yes`.", ""]
         L += ["- " + " = ".join(f"`{q}`" for q in sorted(str(q.relative_to(root)) for q in g)) for g in copy_groups[:200]]
         if len(copy_groups) > 200: L.append(f"- … {num(len(copy_groups) - 200)} more")
     if years:
