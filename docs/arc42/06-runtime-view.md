@@ -41,7 +41,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     C["folders.toml; Ollama reachable, model there and loaded\n(else exit 2)"] --> F
-    F[each file in the inbox, one after the other] --> RD[read text: PDF, OCR, office, mail, HTML]
+    F[each file in the inbox and its subfolders, one after the other] --> RD[read text: PDF, OCR, office, mail, HTML]
     RD --> M{"model: folder + copies + confidence\n(file name, first 1500 characters)"}
     M -- "error, timeout, folder not listed" --> P[review folder + reason]
     M -- "confidence < 0.7" --> P

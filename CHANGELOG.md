@@ -4,6 +4,15 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
+## [0.12.0] - 2026-12-19
+
+### Changed
+
+- `sort` also files the documents in subfolders of the inbox. The review folder and folders
+  starting with `_`, `.`, `#` or `@` are left out. With `--apply`, subfolders that filing left
+  empty are removed; folders that were empty before stay.
+- Reports and `sort-log.csv` name a file by its path inside the inbox (`Scans/brief.pdf`).
+
 ## [0.11.1] - 2026-12-19
 
 ### Changed

@@ -2,7 +2,8 @@
 """
 sort.py – files incoming mail from the inbox into the archive.
 
-For every file in the inbox (<archive>/Inbox or --inbox), one after the other:
+For every file in the inbox (<archive>/Inbox or --inbox) and its subfolders, one after the other
+(left out: the review folder and folders starting with . _ # @):
   1. Read the text (text.py): PDF (no text: OCR), image (OCR), Office/ODF, e-mail (.eml), text.
   2. A local language model (Ollama, see llm.py) gets the file name, the start of the text and
      the folders described in <inbox>/.ordnig/folders.toml; it picks one folder and the copy
@@ -250,9 +251,34 @@ def file_all(results, root: Path, inbox: Path, review: str, apply: bool):
 
 
 # ----------------------------------------------------------------- Flow
-def inbox_files(inbox: Path):
-    return sorted(p for p in inbox.iterdir()
-                  if p.is_file() and not p.name.startswith((".", "~$", "_")) and not p.is_symlink())
+def inbox_files(inbox: Path, review=None):
+    """Files of the inbox and its subfolders, sorted. Left out: hidden and temp files, links, the
+    review folder, folders starting with . _ # @ (the state in .ordnig, parked files) and system folders."""
+    skip = {inbox / review} if review else set()
+    out = []
+    for d, dirs, names in os.walk(inbox):
+        d = Path(d)
+        dirs[:] = sorted(n for n in dirs if not n.startswith(("_", *archive.HIDDEN_PREFIXES))
+                         and n not in archive.SYSTEM_DIRS and d / n not in skip and not (d / n).is_symlink())
+        out += [d / n for n in names if not n.startswith((".", "~$", "_"))
+                and not (d / n).is_symlink() and (d / n).is_file()]
+    return sorted(out)
+
+
+def remove_emptied(results, inbox: Path):
+    """After --apply: subfolders of the inbox that filing left empty are removed (only empty ones,
+    never the inbox itself)."""
+    for d in sorted({p for r in results if r["status"] != "error" for p in r["file"].parents
+                     if p != inbox and p.is_relative_to(inbox)}, key=lambda p: -len(p.parts)):
+        try:
+            d.rmdir()
+        except OSError:
+            pass                     # not empty (or gone): stays
+
+
+def shown(f: Path, inbox: Path):
+    """The file as reports and the log name it: its path inside the inbox."""
+    return f.relative_to(inbox).as_posix()
 
 def options():
     d = llm.DEFAULTS
@@ -345,19 +371,21 @@ def main():
 
     if args.apply:
         ostate.check_sort_log()                               # before the first move
-    files = inbox_files(inbox)
+    files = inbox_files(inbox, review)
     if files:                        # no model load for an empty inbox (timer runs)
         prepare()
     results = []
     for i, f in enumerate(files, 1):
-        progress(f"Sorting {i}/{len(files)}: {f.name}")
+        progress(f"Sorting {i}/{len(files)}: {shown(f, inbox)}")
         results.append({**decide(f, cfg, model, args.lang, today, args.confidence), "file": f})
     progress_done()
     counts = file_all(results, root, inbox, review, args.apply)
+    if args.apply:
+        remove_emptied(results, inbox)
 
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     if args.apply:
-        ostate.append_sort([dict(time=stamp, file=r["file"].name, status=r["status"], to=r["to"],
+        ostate.append_sort([dict(time=stamp, file=shown(r["file"], inbox), status=r["status"], to=r["to"],
                              copies=r["copied_to"], source=r["source"], reason=r["reason"],
                              sha256=r.get("sha256", "")) for r in results])
     if args.report:
@@ -366,7 +394,7 @@ def main():
             w = csv.writer(fh)
             w.writerow(["file", "status", "to", "copies", "source", "reason", "suggestion", "time"])
             for r in results:
-                w.writerow([r["file"].name, r["status"], r["to"], state.COPY_SEP.join(r["copied_to"]),
+                w.writerow([shown(r["file"], inbox), r["status"], r["to"], state.COPY_SEP.join(r["copied_to"]),
                             r["source"], r["reason"], r["suggestion"], stamp])
     verb = "filed" if args.apply else "would be filed"
     table = [("In the inbox", len(files)), (f"  {verb}", counts["filed"]),
@@ -400,7 +428,7 @@ def write_sort_report(path, root, inbox, results, table, notes, applied):
                     tree[k] = f"{'✓' if applied else '→'} copy of {r['to']}"
         else:
             mark = "✗" if r["status"] == "error" else "⊘"
-            key = r["file"].name if r["status"] == "error" else r["to"]
+            key = shown(r["file"], inbox) if r["status"] == "error" else r["to"]
             tree[f"{rel_inbox}/{key}"] = f"{mark} {r['reason']}" + \
                 (f"; suggestion: {r['suggestion']}" if r["suggestion"] else "")
     title = "Inbox sorted" if applied else "Inbox (preview)"
