@@ -6,7 +6,7 @@ describe_folders.py – drafts the folder list `ordnig sort` needs: a local lang
 this tool never writes folders.toml.
 
 A one-off helper, not part of ordnig: it runs in its own image on top of the ordnig image and
-uses ordnig's reading code (sort.extract) and its HTTP call to Ollama (llm.Model._call).
+uses ordnig's reading code (text.best) and its HTTP call to Ollama (llm.Model._call).
 
 The work is cut into small steps, so that a small model (qwen3:4b) can do it:
   1. Folders (no model): every folder with documents is a candidate; year folders (2019, 2020 …)
@@ -210,7 +210,7 @@ def facts_for(docs, n, root, client, system, chars, cache, model, lang):
         if len(out) >= n or read >= 3 * n:
             break
         read += 1
-        path, text = sort.first_text(doc, lang)
+        path, text = sort.text.best(doc, lang)
         if path is None:
             continue
         key = fact_key(path, root, model)

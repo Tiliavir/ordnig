@@ -55,7 +55,7 @@ CDI steps above.
 ```sh
 git clone https://github.com/Tiliavir/ordnig && cd ordnig
 podman build -t describe-folders tools/describe-folders
-# other ordnig version (0.11 or newer): --build-arg ORDNIG_IMAGE=ghcr.io/tiliavir/ordnig:x.y.z
+# other ordnig version (0.11.1 or newer): --build-arg ORDNIG_IMAGE=ghcr.io/tiliavir/ordnig:x.y.z
 ```
 
 ## 3. Run
