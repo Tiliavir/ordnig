@@ -50,6 +50,8 @@ the start of each document and picks one of the folders you describe in
 `<inbox>/.ordnig/folders.toml` ([example](docs/folders.example.toml)); a folder can also ask
 for copies, e.g. into the tax year. Documents never leave your machine. Anything unsure, unreadable or
 without an answer goes to `<inbox>/_Review/` (configurable) with the model's suggestion in the report.
+Subfolders of the inbox are read too (a scanner's or mail client's folders); `--apply` removes those
+it leaves empty. Folders starting with `_` (e.g. one you park files in), `.`, `#` or `@` are left alone.
 
 [`compose.yaml`](compose.yaml) runs ordnig next to Ollama and pulls the model (`qwen3:4b`,
 about 2.5 GB, 4 GB RAM) on first use:

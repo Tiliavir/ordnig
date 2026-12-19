@@ -192,6 +192,44 @@ class Command(Archive):
         self.assertTrue((self.root / "Bank/2026/auszug.txt").exists())
         self.assertTrue((self.root / "Inbox/_Prüfen/police.txt").exists())
 
+    def test_subfolders_of_the_inbox_are_sorted_too(self):
+        self.put("Inbox/Scans/Bank/scan.txt", f"{DKB} Datum 05.11.2026")
+        self.put("Inbox/Scans/Bank/.DS_Store", "x")
+        self.put("Inbox/_Später/warte.txt", DKB)                      # parked by hand: left alone
+        self.put("Inbox/.ordnig/x.txt", DKB)
+        code, rows, _ = self.run_sort("--apply")
+        self.assertEqual(rows["Scans/Bank/scan.txt"]["to"], "Bank/2026/scan.txt")
+        self.assertTrue((self.root / "Bank/2026/scan.txt").exists())
+        self.assertNotIn("_Später/warte.txt", rows)
+        self.assertNotIn(".ordnig/x.txt", rows)
+        self.assertTrue((self.root / "Inbox/Scans/Bank").exists())     # .DS_Store keeps it
+        log = (self.root / "Inbox/.ordnig/sort-log.csv").read_text(encoding="utf-8")
+        self.assertIn("Scans/Bank/scan.txt", log)
+
+    def test_emptied_subfolders_go_review_folder_stays(self):
+        self.put("Inbox/Post/Januar/brief.txt", f"{DKB} Datum 05.11.2026")
+        self.put("Inbox/Post/Januar/police.txt", RV)                   # to review
+        (self.root / "Inbox/Leer").mkdir()
+        self.run_sort("--apply")
+        self.assertFalse((self.root / "Inbox/Post").exists())
+        self.assertTrue((self.root / "Inbox/Leer").exists())           # was empty before: not ours
+        self.assertTrue((self.root / "Inbox/_Prüfen/police_2.txt").exists())
+        code, rows, _ = self.run_sort("--apply")                       # review folder is not read again
+        self.assertEqual(rows, {})
+        self.assertTrue((self.root / "Inbox/_Prüfen").exists())
+
+    def test_same_name_in_two_subfolders(self):
+        self.put("Inbox/A/scan.txt", f"{DKB} Datum 05.11.2026 eins")
+        self.put("Inbox/B/scan.txt", f"{DKB} Datum 05.11.2026 zwei")
+        self.run_sort("--apply")
+        self.assertEqual(sorted(p.name for p in (self.root / "Bank/2026").iterdir()), ["auszug.txt", "scan.txt", "scan_2.txt"])
+
+    def test_preview_moves_and_removes_nothing(self):
+        self.put("Inbox/Post/brief.txt", f"{DKB} Datum 05.11.2026")
+        code, rows, _ = self.run_sort()
+        self.assertEqual(rows["Post/brief.txt"]["status"], "filed")
+        self.assertTrue((self.root / "Inbox/Post/brief.txt").exists())
+
     def test_empty_inbox_does_not_load_the_model(self):
         for f in ("auszug.txt", "police.txt"):
             (self.root / "Inbox" / f).unlink()
