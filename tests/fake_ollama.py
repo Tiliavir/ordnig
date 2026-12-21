@@ -12,7 +12,7 @@ import http.server, json, re, sys
 
 
 def year_after(word, text):
-    m = re.search(word + r"\D*?(\d{4})", text)
+    m = re.search(word + r"[^\n]*?(?<!\d)(\d{4})(?!\d)", text)        # "Datum 03.11.2026" -> 2026
     return int(m.group(1)) if m else None
 
 
