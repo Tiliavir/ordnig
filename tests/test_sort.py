@@ -1,11 +1,13 @@
 """Unit tests for src/sort.py (no external tools: text files only; the model is a stub)."""
-import contextlib, csv, importlib.util, io, sys, tempfile, unittest
+import contextlib, csv, http.server, importlib.util, io, sys, tempfile, threading, unittest
 from datetime import date
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 spec = importlib.util.spec_from_file_location("sort", SRC / "sort.py")
 sort = importlib.util.module_from_spec(spec); spec.loader.exec_module(sort)
+spec = importlib.util.spec_from_file_location("fake_ollama", Path(__file__).resolve().parent / "fake_ollama.py")
+fake_ollama = importlib.util.module_from_spec(spec); spec.loader.exec_module(fake_ollama)
 
 TODAY = date(2026, 11, 16)
 DKB = "Deutsche Kreditbank AG Kontoauszug Girokonto Buchungen Lastschrift Gutschrift Saldo Kontonummer 1234567"
@@ -148,22 +150,12 @@ class Evaluate(Archive):
         self.assertEqual((ev["n"], len(stub.asked)), (2, 2))
 
 
-class Command(Archive):
-    """sort as a command: preview (dry run) and --apply, with llm.Model replaced by a Stub."""
+class SortRun(Archive):
+    """Runs sort.main() as the command line does; the OCR tools count as installed."""
     def setUp(self):
         super().setUp()
-        self.put("Bank/2025/alt.txt", DKB)
-        self.put("Inbox/auszug.txt", f"{DKB} Datum 03.11.2026")
-        self.put("Inbox/police.txt", RV)
-        self.stub = Stub(lambda text: Answer("Bank/{year}", (), 0.9, "x", 2026) if "Kreditbank" in text
-                         else Answer("Versicherung", (), 0.4, "x"))
-        self.created = []
-
-        def model(*args, **kw):
-            self.created.append((args, kw))
-            return self.stub
         self.saved = [(sort.llm, "Model", sort.llm.Model), (sort.shutil, "which", sort.shutil.which)]
-        sort.llm.Model, sort.shutil.which = model, lambda tool: "/usr/bin/" + tool
+        sort.shutil.which = lambda tool: "/usr/bin/" + tool
 
     def tearDown(self):
         for obj, name, old in self.saved:
@@ -180,6 +172,23 @@ class Command(Archive):
             sys.argv = argv
         with open(self.root / "r/sort.csv", encoding="utf-8") as f:
             return code, {r["file"]: r for r in csv.DictReader(f)}, out.getvalue()
+
+
+class Command(SortRun):
+    """sort as a command: preview (dry run) and --apply, with llm.Model replaced by a Stub."""
+    def setUp(self):
+        super().setUp()
+        self.put("Bank/2025/alt.txt", DKB)
+        self.put("Inbox/auszug.txt", f"{DKB} Datum 03.11.2026")
+        self.put("Inbox/police.txt", RV)
+        self.stub = Stub(lambda text: Answer("Bank/{year}", (), 0.9, "x", 2026) if "Kreditbank" in text
+                         else Answer("Versicherung", (), 0.4, "x"))
+        self.created = []
+
+        def model(*args, **kw):
+            self.created.append((args, kw))
+            return self.stub
+        sort.llm.Model = model
 
     def test_preview_logs_suggestions_and_moves_nothing(self):
         code, rows, out = self.run_sort("--ollama-url", "http://gpu:11434", "--model", "llama3.2:3b", "--chars", "900")
@@ -331,6 +340,37 @@ class Filing(Tmp):
         self.assertIn("copy missing (Blocked/2026/a.pdf)", rs[0]["reason"])
         self.assertEqual((self.root / "Bank/2026/a.pdf").read_text(), "a.pdf")
 
+
+
+class AgainstFakeOllama(SortRun):
+    """The smoke test's sort scenario with text files: the real llm.Model over HTTP against
+    tests/fake_ollama.py, so prompt, schema, answer check, year and copies run together without
+    the OCR tools the smoke test needs. Keep it in step with the sort part of smoke.sh."""
+    def setUp(self):
+        super().setUp()
+        self.put("Bank/2025/alt.txt", DKB)
+        self.put("Inbox/auszug.txt", f"{DKB}\nDatum 03.11.2026\n")
+        self.put("Inbox/beitrag.txt", f"{RV}\nJahresbeitrag 2025 Datum 05.01.2026\n")   # reference year 2025
+        self.put("Inbox/unklar.txt", f"{RV}\nSchreiben\n")
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), fake_ollama.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown(); self.server.server_close()
+        super().tearDown()
+
+    def test_files_by_reference_year_with_copy(self):
+        code, rows, _ = self.run_sort("--apply", "--ollama-url", self.url)
+        self.assertEqual(code, sort.state.REVIEW)
+        self.assertEqual({f: (r["status"], r["to"]) for f, r in rows.items()},
+                         {"auszug.txt": ("filed", "Bank/2026/auszug.txt"),
+                          "beitrag.txt": ("filed", "Versicherung/beitrag.txt"),
+                          "unklar.txt": ("review", "_Prüfen/unklar.txt")})
+        for f in ("Bank/2026/auszug.txt", "Versicherung/beitrag.txt", "Steuer/2025/beitrag.txt", "Inbox/_Prüfen/unklar.txt"):
+            self.assertTrue((self.root / f).exists(), f)
+        _, _, out = self.run_sort("--eval", "--ollama-url", self.url)
+        self.assertIn("Year right", out)
 
 if __name__ == "__main__":
     unittest.main()

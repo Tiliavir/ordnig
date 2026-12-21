@@ -14,6 +14,7 @@
 
 ## Quality gates
 
-Unit tests (stdlib `unittest`, Ollama replaced by a fake), shellcheck, smoke test of the real image on amd64
+Unit tests (stdlib `unittest`, Ollama replaced by a fake; the smoke test's `sort` scenario also runs as a unit test
+with text files against `tests/fake_ollama.py`), shellcheck, smoke test of the real image on amd64
 and arm64 (veraPDF must confirm 2u; `sort` against a fake Ollama over HTTP; exit codes 2, 3 and 4), Trivy (fails on fixable
 critical findings), image size compared with the latest release.
