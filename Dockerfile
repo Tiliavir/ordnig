@@ -1,6 +1,6 @@
 # Both stages pinned to the same digest; Dependabot proposes updates for both.
 
-# --- veraPDF and a minimal Java runtime; curl, unzip, JDK and binutils (objcopy
+# --- veraPDF and a minimal Java runtime; unzip, JDK and binutils (objcopy
 #     for jlink --strip-debug) stay here.
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS java
 
@@ -9,12 +9,12 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG VERAPDF_URL=https://software.verapdf.org/releases/verapdf-installer.zip
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl unzip default-jdk-headless binutils \
+      binutils ca-certificates default-jdk-headless unzip \
  && rm -rf /var/lib/apt/lists/*
 
 COPY docker/verapdf-auto-install.xml /tmp/auto-install.xml
-RUN curl -fsSL -o /tmp/vera.zip "$VERAPDF_URL" \
- && unzip -q /tmp/vera.zip -d /tmp/vera \
+ADD $VERAPDF_URL /tmp/vera.zip
+RUN unzip -q /tmp/vera.zip -d /tmp/vera \
  && sh "$(find /tmp/vera -maxdepth 2 -type f -name '*install' | head -1)" /tmp/auto-install.xml
 
 # Modules as in veraPDF's own Docker image (veraPDF-apps/Dockerfile).
@@ -28,16 +28,17 @@ FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ORDNIG_VERSION=dev
 
-# Last line: native libraries of the Java runtime (normally pulled in by the JRE package).
+# Sorted; the lib* packages are the native libraries of the Java runtime (normally pulled in
+# by the JRE package).
 RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends \
-      python3 file tini ca-certificates \
-      ocrmypdf ghostscript img2pdf \
-      tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng tesseract-ocr-frk \
-      tesseract-ocr-fra tesseract-ocr-ita \
-      libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
-      fonts-dejavu fonts-liberation fonts-liberation2 fonts-noto-core \
-      fonts-crosextra-carlito fonts-crosextra-caladea \
+      ca-certificates file \
+      fonts-crosextra-caladea fonts-crosextra-carlito fonts-dejavu fonts-liberation \
+      fonts-liberation2 fonts-noto-core ghostscript img2pdf \
       libfreetype6 libgif7 libharfbuzz0b libjpeg8 liblcms2-2 libpng16-16t64 \
+      libreoffice-calc-nogui libreoffice-impress-nogui libreoffice-writer-nogui \
+      ocrmypdf python3 \
+      tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng tesseract-ocr-fra tesseract-ocr-frk \
+      tesseract-ocr-ita tini \
  && rm -rf /var/lib/apt/lists/*
 
 ENV JAVA_HOME=/opt/java
@@ -64,8 +65,10 @@ RUN chmod +x /usr/local/bin/ordnig \
       echo "Python:      $(python3 --version)"; \
       echo "Base:        $(. /etc/os-release && echo "$PRETTY_NAME")"; } > /opt/ordnig/versions.txt
 
-# Runs fine as any UID (docker run --user); LibreOffice gets a temp profile per job.
+# Runs fine as any UID (docker run --user, compose: ORDNIG_USER); LibreOffice gets a temp profile
+# per job. Without --user it runs as an unprivileged user, never as root.
 ENV HOME=/tmp OMP_THREAD_LIMIT=1 PYTHONDONTWRITEBYTECODE=1
+USER 65534:65534
 VOLUME ["/archive", "/report"]
 ENTRYPOINT ["tini", "--", "ordnig"]
 CMD ["preview"]
