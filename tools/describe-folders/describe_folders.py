@@ -108,8 +108,7 @@ def survey(root: Path, inbox):
         groups = defaultdict(list)
         for n in files:
             groups[versions.document_of(n)].append(n)
-        docs = out.setdefault(rel, [])
-        docs += [[d / n for n in sorted(v, key=lambda x: (versions.preference(x), x))] for v in groups.values()]
+        out.setdefault(rel, []).extend([d / n for n in sorted(v, key=lambda x: (versions.preference(x), x))] for v in groups.values())
     return out
 
 
@@ -244,7 +243,7 @@ def fact_line(f):
 
 # ----------------------------------------------------------------- 3. One line per folder
 def desc_prompt(path, near, total, facts, years):
-    parent, siblings = near
+    _, siblings = near
     lines = [f"Folder: {path}"]
     if YEAR in path:
         lines.append(f"({YEAR}: one folder per year, {', '.join(years)})")
@@ -376,9 +375,10 @@ def read_cache(path: Path):
         return {"facts": {}, "folders": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        assert isinstance(data.get("facts"), dict) and isinstance(data.get("folders"), dict)
+        if not (isinstance(data.get("facts"), dict) and isinstance(data.get("folders"), dict)):
+            raise ValueError("facts and folders expected")
         return data
-    except (ValueError, AssertionError, AttributeError, UnicodeDecodeError):
+    except (ValueError, AttributeError):          # UnicodeDecodeError and JSON errors are ValueErrors
         print(f"Warning: {path} unreadable, starting from scratch.", file=sys.stderr)
         return {"facts": {}, "folders": {}}
 
@@ -495,7 +495,12 @@ def main():
             ("In this run", len(todo))]
     rows += [(f"  {k}", counts[k]) for k in (*STATUSES, "already done (kept)") if counts[k]]
     rows += [None, ("Sort prompt with this draft (tokens)", f"~{need} of {args.num_ctx}" if need else "?")]
-    notes = [f"Model {args.model} at {args.ollama_url}" + (f", {gpu:.0%} on the GPU" if gpu else ", on the CPU" if gpu == 0 else ""),
+    where = ""
+    if gpu:
+        where = f", {gpu:.0%} on the GPU"
+    elif gpu == 0:
+        where = ", on the CPU"
+    notes = [f"Model {args.model} at {args.ollama_url}" + where,
              f"Draft: {out}", f"Run time {report.duration(time.monotonic() - t0)}"]
     if need and need > args.num_ctx:
         notes.append(f"Too long for sort's --num-ctx {args.num_ctx}: shorten descriptions or raise --num-ctx for sort.")
