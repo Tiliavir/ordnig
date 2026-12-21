@@ -91,7 +91,7 @@ for i in 1 2 3 4; do
   printf '%s\nSchreiben %s mit freundlichen Grüßen\n' "$vers" "$i" > "vers$i.txt"
 done
 printf '%s\nDatum 03.11.2026\n' "$bank" > neu.txt
-printf '%s\nJahresbeitrag Datum 05.01.2026\n' "$vers" > jahr.txt
+printf '%s\nJahresbeitrag 2025 Datum 05.01.2026\n' "$vers" > jahr.txt   # reference year 2025
 soffice --headless --convert-to pdf konto*.txt vers*.txt neu.txt jahr.txt >/dev/null
 mv konto*.pdf "$S/Bank/2025/"; mv vers*.pdf "$S/Versicherung/"
 cp neu.pdf "$S/Inbox/auszug.pdf"
@@ -137,7 +137,7 @@ kill "$holder"; wait "$holder" 2>/dev/null || true
 
 rc=0; ORDNIG_SRC=$S ordnig sort --apply > "$W/sort.txt" || rc=$?
 [[ $rc == 4 ]] || { cat "$W/sort.txt"; fail "sort --apply: exit $rc, expected 4"; }
-for f in Versicherung/beitrag.pdf Steuer/2026/beitrag.pdf Bank/2026/auszug.pdf Bank/2026/scan.png Inbox/_Review/doppelt.pdf Inbox/_Review/archiv.zip; do
+for f in Versicherung/beitrag.pdf Steuer/2025/beitrag.pdf Bank/2026/auszug.pdf Bank/2026/scan.png Inbox/_Review/doppelt.pdf Inbox/_Review/archiv.zip; do
   [[ -s $S/$f ]] || { cat "$W/sort.txt" "$ORDNIG_OUT"/*-sort.csv; fail "sort: missing $f"; }
 done
 [[ -z $(find "$S/Inbox" -maxdepth 1 -type f) ]] || fail "sort left files in the inbox"

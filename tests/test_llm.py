@@ -17,7 +17,7 @@ PATHS, COPY = FOLDERS.paths, FOLDERS.copy_paths
 
 
 def answer(**kw):
-    a = {"reason": "Kontoauszug der Bank", "folder": "Bank/{year}", "copies": [], "confidence": 0.9}
+    a = {"reason": "Kontoauszug der Bank", "folder": "Bank/{year}", "year": 2025, "copies": [], "confidence": 0.9}
     return json.dumps({**a, **kw})
 
 
@@ -28,7 +28,8 @@ def reply(content, **kw):
 class Parse(unittest.TestCase):
     def test_valid_answer(self):
         a = llm.parse(answer(copies=["Steuer/{year}"], reason="  Jahres-\n abrechnung "), PATHS, COPY)
-        self.assertEqual(a, llm.Answer("Bank/{year}", ("Steuer/{year}",), 0.9, "Jahres- abrechnung"))
+        self.assertEqual(a, llm.Answer("Bank/{year}", ("Steuer/{year}",), 0.9, "Jahres- abrechnung", 2025))
+        self.assertIsNone(llm.parse(answer(year=None), PATHS, COPY).year)      # no year in the document
 
     def test_copy_equal_to_folder_and_duplicates_are_dropped(self):
         a = llm.parse(answer(folder="Steuer/{year}", copies=["Steuer/{year}", "Steuer/{year}"]), PATHS, COPY)
@@ -36,7 +37,10 @@ class Parse(unittest.TestCase):
 
     def test_invalid_answers(self):
         cases = {"not json": "not JSON", "[1]": "not a JSON object",
-                 json.dumps({"folder": "Bank/{year}"}): "without reason, copies, confidence",
+                 json.dumps({"folder": "Bank/{year}"}): "without reason, year, copies, confidence",
+                 answer(year="2025"): "year is not a whole number",
+                 answer(year=2025.5): "year is not a whole number",
+                 answer(year=True): "year is not a whole number",
                  answer(folder="Urlaub"): "folder not in folders.toml",
                  answer(folder="Bank/2026"): "folder not in folders.toml",       # a year is not a folder
                  answer(copies=["Versicherung"]): "without copy_when",
@@ -64,7 +68,9 @@ class Prompt(unittest.TestCase):
         s = llm.schema(PATHS, COPY)
         self.assertEqual(s["properties"]["folder"]["enum"], PATHS)
         self.assertEqual(s["properties"]["copies"]["items"]["enum"], COPY)
-        self.assertEqual(list(s["properties"])[0], "reason")              # why first, then the folder
+        self.assertEqual(list(s["properties"])[:3], ["reason", "folder", "year"])   # why first, then the folder
+        self.assertEqual(s["properties"]["year"]["type"], ["integer", "null"])
+        self.assertIn("year", s["required"])
         self.assertEqual(llm.schema(PATHS, [])["properties"]["copies"]["maxItems"], 0)
 
 

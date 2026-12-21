@@ -17,7 +17,8 @@
 - Spreadsheets as PDF are for reading; the ODS keeps formulas.
 - Encrypted PDFs are skipped and listed in the log.
 - Fonts without Unicode mapping (Symbol, Wingdings) can block 2u → stays 2b.
-- `sort`: a letter for an earlier year needs a `year` pattern; HEIC and `.msg` are not read.
+- `sort`: the reference year comes from the model; a wrong year that appears in the document is not caught
+  (the report shows it). HEIC and `.msg` are not read.
 - `sort` on a CPU: a few seconds per document; long folder lists need a larger `--num-ctx` and more time.
 - `--eval` does not measure copies: the archive does not record which were intended.
 - ordnig ≤ 0.7 ignores lock and `version.json`.

@@ -17,7 +17,7 @@ The work is cut into small steps, so that a small model (qwen3:4b) can do it:
      kind · issuer · subject. Cached, so an interrupted run goes on where it stopped.
   3. One line per folder (one short call): the model gets the folder path, its neighbours and
      the collected facts, not the documents, and writes the description.
-Nothing else is left to the model: no year patterns, no copy_when (your decisions).
+Nothing else is left to the model: no copy_when (your decision).
 
 Entries already in folders.toml are taken over unchanged and not described again, so the draft
 is always a complete folder list. State between runs: <inbox>/.ordnig/describe-folders.json.
@@ -319,7 +319,7 @@ def entry_lines(e):
 
 HEADER = """\
 # Draft of folders.toml – written by tools/describe-folders with {model}, {today}.
-# Read every line, correct it, add year patterns and copy_when where needed
+# Read every line, correct it, add copy_when where needed
 # (docs/folders.example.toml), delete folders sort should not file into,
 # then save the file as folders.toml next to this one.
 # Entries from folders.toml are taken over unchanged.

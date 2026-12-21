@@ -22,7 +22,7 @@ words that model understands. A small model needs small questions, so the work i
    answering. An answer that is too long or about the task is not taken; the line is then put
    together from the most frequent facts and marked in the draft for rewording.
 
-Year patterns and `copy_when` stay your decision; the tool does not guess them. Entries already
+`copy_when` stays your decision; the tool does not guess it. Entries already
 in `folders.toml` are taken over unchanged and not described again, so the draft is always a
 complete folder list. Folders with fewer documents with text than `--min-docs` (scans: run
 `ordnig run` first, it adds OCR text) and empty ones are listed with a `# TODO` and no
@@ -111,7 +111,7 @@ the folder holds and what the model read in them. Then:
 - correct the descriptions; keep them short, every line goes into each `sort` prompt (the
   summary shows how many tokens the folder list needs, the draft flags lines that are too long);
 - describe the `# TODO` folders by hand, or delete those `sort` should not file into;
-- add `year` patterns and `copy_when` ([example](../../docs/folders.example.toml));
+- add `copy_when` ([example](../../docs/folders.example.toml));
 - save it as `<inbox>/.ordnig/folders.toml`, then measure: `ordnig sort --eval`.
 
 Later runs take every entry of `folders.toml` over as it is; they only add folders that are

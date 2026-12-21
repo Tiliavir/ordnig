@@ -4,8 +4,8 @@ folders.py – the folders `sort` may file into, as the owner describes them in
 
 Owns everything about that file: reading it strictly, the folder list for the model, and turning
 the folder the model chose into a path in the archive. {year} (only as the last folder) becomes
-the year from the folder's `year` pattern or the newest date in the text; copies always take the
-newest date (the pattern describes letters filed in that folder, not the copied ones).
+the reference year the model gave (the year the document is about), for the folder and its copies
+alike; it is used only if it is plausible and appears in the document.
 """
 import re, tomllib
 from dataclasses import dataclass
@@ -14,18 +14,18 @@ from pathlib import Path
 
 REVIEW = "_Review"        # default review folder in the inbox
 YEAR = "{year}"
-KEYS = {"path", "description", "year", "copy_when"}
+KEYS = {"path", "description", "copy_when"}
+REMOVED = {"year": "0.13"}   # key -> version since it is no longer read
 
 
 class NoYear(Exception):
-    """{year} in a folder, but no year in the document; the reason is in the message."""
+    """{year} in a folder, but no usable year from the model; the reason is in the message."""
 
 
 @dataclass(frozen=True)
 class Folder:
     path: str                       # relative to the archive, {year} not filled in
     description: str = ""           # what the model reads about the folder
-    year: re.Pattern = None         # group 1 = year, instead of the newest date
     copy_when: str = ""             # documents that get a copy here too
 
 
@@ -34,31 +34,36 @@ class Folders:
         self.all, self.review = list(folders), review
         self.paths = [f.path for f in self.all]
         self.copy_paths = [f.path for f in self.all if f.copy_when]
-        self._pattern = {f.path: f.year for f in self.all}
 
     def listing(self):
         """For the model: (folder lines with description, copy-condition lines)."""
         return ([f"- {f.path}" + (f": {f.description}" if f.description else "") for f in self.all],
                 [f"- {f.path}: {f.copy_when}" for f in self.all if f.copy_when])
 
-    def place(self, folder, copies, text, today: date):
-        """Chosen folder and copy folders -> (target, [copies]) relative to the archive.
-        NoYear when a {year} folder gets no year from the text."""
-        target = _fill(folder, lambda: year_of(text, today, self._pattern[folder]), f"for {folder}")
-        return target, [_fill(c, lambda: year_of(text, today), f"for the copy to {c}") for c in copies]
+    def place(self, folder, copies, year, text, today: date):
+        """Chosen folder, copy folders and the model's year -> (target, [copies]) relative to the
+        archive. NoYear when a {year} folder is involved and the year is missing or not usable."""
+        paths = [folder, *copies]
+        if any(YEAR in p for p in paths):
+            y = checked_year(year, text, today)
+            paths = [p.replace(YEAR, str(y)) for p in paths]
+        return paths[0], paths[1:]
 
-    def year(self, folder, text, today: date):
-        """The year the folder would get (for --eval)."""
-        return year_of(text, today, self._pattern[folder])
 
+def checked_year(year, text, today: date):
+    """The model's year, if it is a plausible year that appears in the document (text and file
+    name): as four digits or as the year of a date (31.12.25). Else NoYear with the reason."""
+    if year is None:
+        raise NoYear("no year from the model")
+    if not 1950 <= year <= today.year + 1:
+        raise NoYear(f"year {year} from the model is implausible")
+    if year not in years_in(text, today):
+        raise NoYear(f"year {year} from the model is not in the document")
+    return year
 
-def _fill(path, year, what):
-    if YEAR not in path:
-        return path
-    y = year()
-    if y is None:
-        raise NoYear(f"no year found {what}")
-    return path.replace(YEAR, str(y))
+def years_in(text, today: date):
+    """Every year the document mentions: four-digit numbers and the years of dates."""
+    return {int(y) for y in YEAR_NUM.findall(text)} | {d.year for d in dates(text, today)}
 
 
 # ----------------------------------------------------------------- Reading folders.toml
@@ -96,7 +101,10 @@ def load(path: Path, root: Path):
             errors.append(f"folder {i}: [[folder]] table with path, description … expected"); continue
         p = f.get("path")
         where = f"folder {i}" + (f" ({p})" if isinstance(p, str) else "")
-        unknown = set(f) - KEYS
+        for key in sorted(set(f) & set(REMOVED)):
+            errors.append(f"{where}: {key} is no longer read (since {REMOVED[key]}): the model gives the "
+                          f"year the document is about – delete the line")
+        unknown = set(f) - KEYS - set(REMOVED)
         if unknown:
             errors.append(f"{where}: unknown keys: {', '.join(sorted(map(str, unknown)))}")
         if not (isinstance(p, str) and p.strip("/").strip()):
@@ -113,25 +121,10 @@ def load(path: Path, root: Path):
                 errors.append(f"{where}: {key} must be a text")
             else:
                 entry[key] = " ".join(val.split())
-        if "year" in f:
-            if YEAR not in p:
-                errors.append(f"{where}: year set, but path contains no {YEAR}")
-            entry["year"] = _compile(f["year"], f"{where}.year", errors, need_group=True)
         found.append(Folder(**entry))
     if errors:
         raise SystemExit(f"{path}:\n  " + "\n  ".join(errors))
     return Folders(found, review)
-
-def _compile(pattern, where, errors, need_group=False):
-    if not isinstance(pattern, str):
-        errors.append(f"{where}: pattern must be a text"); return None
-    try:
-        rx = re.compile(pattern, re.I | re.M)
-    except re.error as e:
-        errors.append(f"{where}: invalid pattern {pattern!r}: {e}"); return None
-    if need_group and rx.groups < 1:
-        errors.append(f"{where}: pattern needs a group for the year, e.g. (\\d{{4}})"); return None
-    return rx
 
 def _check_target(root: Path, target: str, where: str):
     """The folder must exist; with {year} the folder above it (the year is created)."""
@@ -152,6 +145,7 @@ MONTHS = {"januar": 1, "jänner": 1, "jan": 1, "februar": 2, "feb": 2, "märz": 
 D_DOT = re.compile(r"(?<![\d.])(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})(?![\d.])")
 D_DOT2 = re.compile(r"(?<![\d.])(\d{2})\.(\d{2})\.(\d{2})(?![\d.])")
 D_ISO = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+YEAR_NUM = re.compile(r"(?<!\d)((?:19|20)\d\d)(?!\d|[.,]\d)")   # also in dates; not in 2019,50 €
 D_WORD = re.compile(r"(?<!\d)(\d{1,2})\.?\s+(" + "|".join(sorted(MONTHS, key=len, reverse=True)) +
                     r")\.?\s+(\d{4})(?!\d)", re.I)
 
@@ -173,15 +167,3 @@ def dates(text, today: date):
     for d, mon, y in D_WORD.findall(text):
         add(int(y), MONTHS[mon.casefold()], int(d))
     return found
-
-def year_of(text, today: date, pattern=None):
-    """Year for filing: group 1 of the pattern, else the newest date up to today."""
-    if pattern is not None:
-        m = pattern.search(text)
-        if not m:
-            return None
-        g = m.group(1)
-        y = int(g) if g and g.isdigit() else None
-        return y if y and 1950 <= y <= today.year else None
-    ds = dates(text, today)
-    return max(ds).year if ds else None
