@@ -10,6 +10,7 @@ Tests check the protocol against a local HTTP server; `sort`'s tests replace Mod
 """
 import json, urllib.error, urllib.request
 from dataclasses import dataclass
+from typing import Optional
 
 URL, MODEL = "http://ollama:11434", "qwen3:4b"   # the service name in compose.yaml; any host works
 DEFAULTS = {"chars": 1500, "confidence": 0.7, "timeout": 120, "num_ctx": 8192}
@@ -29,7 +30,7 @@ class Answer:
     copies: tuple         # folders with copy_when, without folder
     confidence: float     # 0–1, as the model rates itself
     reason: str
-    year: int = None      # the year the document is about; None if the model saw none
+    year: Optional[int] = None   # the year the document is about; None if the model saw none
 
 
 class Model:

@@ -325,9 +325,8 @@ def run(main):
     except SystemExit as e:
         if isinstance(e.code, str):
             print(e.code, file=sys.stderr)
-            code = SETUP
-        else:
-            code = e.code
+            raise SystemExit(SETUP) from None
+        raise
     sys.exit(code or OK)
 
 

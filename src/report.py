@@ -65,35 +65,38 @@ def tree(root_name, notes, folder_note=None, folders=()):
     Default: the number of files. Folders first, then files, each case-insensitively sorted."""
     folder_note = folder_note or (lambda rel, below: files_word(len(below)))
     top = {}
-    def node(parts):
-        n = top
-        for part in parts:
-            n = n.setdefault(part + "/", {})
-        return n
     for d in folders:
         if d != ".":
-            node(Path(d).parts)
+            _node(top, Path(d).parts)
     for rel in notes:
         parts = Path(rel).parts
-        node(parts[:-1])[parts[-1]] = rel
-
-    def below(n):
-        return [x for v in n.values() for x in (below(v) if isinstance(v, dict) else [v])]
-
-    out = [f"{root_name}/  —  {folder_note('.', below(top))}"]
-    def walk(n, prefix, rel):
-        keys = sorted(n, key=lambda k: (not isinstance(n[k], dict), k.lower()))
-        for i, k in enumerate(keys):
-            branch, cont = ("└── ", "    ") if i == len(keys) - 1 else ("├── ", "│   ")
-            v = n[k]
-            if isinstance(v, dict):
-                sub = os.path.join(rel, k[:-1]) if rel != "." else k[:-1]
-                out.append(f"{prefix}{branch}{k}  —  {folder_note(sub, below(v))}")
-                walk(v, prefix + cont, sub)
-            else:
-                out.append(f"{prefix}{branch}{k}  {notes[v]}")
-    walk(top, "", ".")
+        _node(top, parts[:-1])[parts[-1]] = rel
+    out = [f"{root_name}/  —  {folder_note('.', _below(top))}"]
+    _walk(top, "", ".", notes, folder_note, out)
     return out
+
+def _node(top, parts):
+    """The nested dict for a folder path (folders end with /), created on the way."""
+    n = top
+    for part in parts:
+        n = n.setdefault(part + "/", {})
+    return n
+
+def _below(n):
+    """All file paths below a node."""
+    return [x for v in n.values() for x in (_below(v) if isinstance(v, dict) else [v])]
+
+def _walk(n, prefix, rel, notes, folder_note, out):
+    keys = sorted(n, key=lambda k: (not isinstance(n[k], dict), k.lower()))
+    for i, k in enumerate(keys):
+        branch, cont = ("└── ", "    ") if i == len(keys) - 1 else ("├── ", "│   ")
+        v = n[k]
+        if not isinstance(v, dict):
+            out.append(f"{prefix}{branch}{k}  {notes[v]}")
+            continue
+        sub = os.path.join(rel, k[:-1]) if rel != "." else k[:-1]
+        out.append(f"{prefix}{branch}{k}  —  {folder_note(sub, _below(v))}")
+        _walk(v, prefix + cont, sub, notes, folder_note, out)
 
 
 # ----------------------------------------------------------------- Markdown file
