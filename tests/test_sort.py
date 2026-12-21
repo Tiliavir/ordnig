@@ -33,7 +33,6 @@ path = "Bank/{year}"
 path = "Versicherung"
 [[folder]]
 path = "Steuer/{year}"
-year = 'Veranlagungszeitraum (\\d{4})'
 copy_when = "Jahresrechnungen"
 """
 
@@ -70,16 +69,20 @@ class Decide(Archive):
         f = self.put(f"Inbox/{name}", text)
         return sort.decide(f, self.config, Stub(answer), "deu", TODAY, confidence)
 
-    def test_files_into_the_placed_folder(self):
-        r = self.decide(Answer("Versicherung", ("Steuer/{year}",), 0.92, "Jahresrechnung"), f"{RV} vom 05.01.2026")
-        self.assertEqual((r["target"], r["copies"], r["reason"]), ("Versicherung", ["Steuer/2026"], ""))
+    def test_files_into_the_placed_folder_with_the_reference_year(self):
+        r = self.decide(Answer("Versicherung", ("Steuer/{year}",), 0.92, "Jahresrechnung", 2025),
+                        f"{RV} Jahresrechnung 2025 vom 05.01.2026")
+        self.assertEqual((r["target"], r["copies"], r["reason"]), ("Versicherung", ["Steuer/2025"], ""))
         self.assertEqual(r["source"], "model 0.92: Jahresrechnung")
+        self.assertEqual(r["suggestion"], "Versicherung, year 2025 (0.92: Jahresrechnung) + copies Steuer/{year}")
 
-    def test_year_from_the_file_name_and_no_year(self):
-        r = self.decide(Answer("Bank/{year}", (), 0.9, "x"), f"{DKB} ohne Datum", name="auszug_2025-03-01.txt")
+    def test_year_from_the_file_name_and_no_usable_year(self):
+        r = self.decide(Answer("Bank/{year}", (), 0.9, "x", 2025), f"{DKB} ohne Datum", name="auszug_2025-03-01.txt")
         self.assertEqual(r["target"], "Bank/2025")
         r = self.decide(Answer("Bank/{year}", (), 0.9, "x"), f"{DKB} ohne Datum")
-        self.assertEqual((r["target"], r["copies"], r["reason"]), (None, [], "no year found for Bank/{year}"))
+        self.assertEqual((r["target"], r["copies"], r["reason"]), (None, [], "no year from the model"))
+        r = self.decide(Answer("Bank/{year}", (), 0.9, "x", 2024), f"{DKB} vom 03.11.2026")
+        self.assertEqual((r["target"], r["reason"]), (None, "year 2024 from the model is not in the document"))
 
     def test_below_threshold_goes_to_review_with_suggestion(self):
         r = self.decide(Answer("Versicherung", (), 0.55, "eher Versicherung"), RV)
@@ -123,7 +126,7 @@ class Evaluate(Archive):
     def test_measures_accuracy_per_confidence(self):
         def by_text(text):
             if "Kreditbank" in text:
-                return Answer("Bank/{year}", (), 0.95, "x")
+                return Answer("Bank/{year}", (), 0.95, "x", int(text[-4:]))        # the year of "Datum …"
             if "Schreiben 2" in text:
                 return sort.llm.LLMError("no answer within 120 s")
             return Answer("Bank/{year}", (), 0.6, "x")                   # wrong, but unsure
@@ -133,6 +136,11 @@ class Evaluate(Archive):
         self.assertEqual((rows[0.5], rows[0.7]), ((5, 3), (3, 3)))
         self.assertEqual(ev["confusions"], {("Versicherung", "Bank/{year}"): 2})
         self.assertEqual(ev["years"], [(True, True)] * 3)
+
+    def test_year_accuracy_compares_the_models_year_with_the_year_folder(self):
+        ev = sort.evaluate(Stub(lambda text: Answer("Bank/{year}", (), 0.9, "x", 2024 if "Kreditbank" in text else None)),
+                           self.root, self.config, 100, "deu", TODAY, sort.random.Random(1), 0.7)
+        self.assertEqual(sorted(ev["years"]), [(False, False), (True, True), (True, True)])   # a1 is 2025
 
     def test_sample_limits_the_questions(self):
         stub = Stub(Answer("Versicherung", (), 0.9, "x"))
@@ -147,7 +155,7 @@ class Command(Archive):
         self.put("Bank/2025/alt.txt", DKB)
         self.put("Inbox/auszug.txt", f"{DKB} Datum 03.11.2026")
         self.put("Inbox/police.txt", RV)
-        self.stub = Stub(lambda text: Answer("Bank/{year}", (), 0.9, "x") if "Kreditbank" in text
+        self.stub = Stub(lambda text: Answer("Bank/{year}", (), 0.9, "x", 2026) if "Kreditbank" in text
                          else Answer("Versicherung", (), 0.4, "x"))
         self.created = []
 

@@ -8,8 +8,8 @@ For every file in the inbox (<archive>/Inbox or --inbox) and its subfolders, one
   2. A local language model (Ollama, see llm.py) gets the file name, the start of the text and
      the folders described in <inbox>/.ordnig/folders.toml; it picks one folder and the copy
      folders whose copy_when condition the document matches (e.g. the tax year).
-  3. {year} in a folder: the year comes from the newest date in the document or the folder's
-     year pattern.
+  3. {year} in a folder (and in copies): the model also gives the year the document is about
+     (an annual statement for 2025 sent in 2026 is 2025); it is used only if it is in the document.
   4. Unreadable, no text, no answer, an answer outside folders.toml, confidence below
      --confidence, no year for {year} or already filed: <inbox>/_Review/ (configurable).
 
@@ -47,8 +47,9 @@ YEAR = folders.YEAR
 
 # ----------------------------------------------------------------- Deciding
 def describe(ans):
-    """The model's answer for reports: folder (confidence: reason) + copies."""
-    return f"{ans.folder} ({ans.confidence:.2f}: {ans.reason})" + \
+    """The model's answer for reports: folder, year (confidence: reason) + copies."""
+    year = f", year {ans.year}" if ans.year is not None else ""
+    return f"{ans.folder}{year} ({ans.confidence:.2f}: {ans.reason})" + \
         (f" + copies {', '.join(ans.copies)}" if ans.copies else "")
 
 def decide(path: Path, cfg, model, lang, today, confidence):
@@ -69,7 +70,7 @@ def decide(path: Path, cfg, model, lang, today, confidence):
         res["reason"] = f"unsure (confidence {ans.confidence:.2f} < {confidence:.2f})"; return res
     res["source"] = f"model {ans.confidence:.2f}: {ans.reason}"
     try:                                     # a date in the file name counts too
-        res["target"], res["copies"] = cfg.place(ans.folder, ans.copies, path.name + " " + content, today)
+        res["target"], res["copies"] = cfg.place(ans.folder, ans.copies, ans.year, path.name + " " + content, today)
     except folders.NoYear as e:
         res["reason"] = str(e)
     return res
@@ -109,9 +110,6 @@ def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
         if path is None:
             no_text += 1; continue
         progress(f"Evaluating {len(asked) + sum(errors.values()) + 1}/{min(sample, len(docs))}: {path.name}")
-        if YEAR in label:
-            y = cfg.year(label, path.name + " " + content, today)
-            years.append((y is not None and str(y) in path.relative_to(root).parts, y is not None))
         t0 = time.monotonic()
         try:
             ans = model.ask(path.name, content)
@@ -120,6 +118,12 @@ def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
         finally:
             seconds += time.monotonic() - t0
         asked.append((label, ans))
+        if YEAR in label:                     # year folder of the filed document vs. the model's year
+            try:
+                y = folders.checked_year(ans.year, path.name + " " + content, today)
+            except folders.NoYear:
+                y = None
+            years.append((y is not None and str(y) in path.relative_to(root).parts, y is not None))
     progress_done()
     n = len(asked) + sum(errors.values())
     rows = []

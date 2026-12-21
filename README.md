@@ -48,7 +48,8 @@ docker run --rm -v /volume1/archive:/archive:ro -v "$PWD/report:/report" \
 into the archive. A local language model ([Ollama](https://ollama.com), CPU is enough) reads
 the start of each document and picks one of the folders you describe in
 `<inbox>/.ordnig/folders.toml` ([example](docs/folders.example.toml)); a folder can also ask
-for copies, e.g. into the tax year. Documents never leave your machine. Anything unsure, unreadable or
+for copies, e.g. into the tax year. Year folders (`{year}`) get the year a document is about, so the
+statement for 2025 that arrives in January 2026 goes to 2025. Documents never leave your machine. Anything unsure, unreadable or
 without an answer goes to `<inbox>/_Review/` (configurable) with the model's suggestion in the report.
 Subfolders of the inbox are read too (a scanner's or mail client's folders); `--apply` removes those
 it leaves empty. Folders starting with `_` (e.g. one you park files in), `.`, `#` or `@` are left alone.

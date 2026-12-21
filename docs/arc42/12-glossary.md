@@ -9,7 +9,7 @@
 | `folders.toml` | The owner's description of the folders `sort` may file into. |
 | Ollama | Runtime for local language models; `sort` asks it over HTTP. |
 | Confidence | The model's own rating (0–1) of its folder choice; below `--confidence` → review. |
-| `{year}` | Placeholder for a year folder in a target path. |
+| `{year}` | Placeholder for a year folder in a target path; filled with the year the document is about (from the model). |
 | `copy_when` | Condition for an additional copy of a filed document, e.g. in a tax year folder. |
 | PDF/A-2u / 2b | Archival PDF; 2u additionally guarantees Unicode text (searchable, copyable). |
 | ODF | OpenDocument (`.odt`, `.ods`, `.odp`). |

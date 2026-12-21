@@ -4,8 +4,8 @@ llm.py – the language model `sort` asks where a document belongs (Ollama, loca
 Interface: Model(...).prepare() once, then Model.ask(file name, text) -> Answer per document;
 LLMError when there is no usable answer. Everything about Ollama stays in here: its HTTP API
 (stdlib urllib), the request (folder list first, then the start of the document; temperature 0;
-the answer forced into a JSON schema with the listed folders as the only choices) and checking
-the answer again, because a model may ignore the schema.
+the answer forced into a JSON schema with the listed folders as the only choices, plus the year
+the document is about) and checking the answer again, because a model may ignore the schema.
 Tests check the protocol against a local HTTP server; `sort`'s tests replace Model as a whole.
 """
 import json, urllib.error, urllib.request
@@ -29,6 +29,7 @@ class Answer:
     copies: tuple         # folders with copy_when, without folder
     confidence: float     # 0–1, as the model rates itself
     reason: str
+    year: int = None      # the year the document is about; None if the model saw none
 
 
 class Model:
@@ -102,7 +103,7 @@ def system_prompt(folder_lines, copy_lines):
     """The fixed part of every request: first in the prompt, so Ollama reuses it between files."""
     lines = ["You file incoming documents (letters, bills, statements, e-mails) into a personal archive.",
              "Pick the one folder from the list below where the document belongs.",
-             '"{year}" in a folder stands for the year folder; it is filled in later, never choose a year.',
+             '"{year}" in a folder stands for the year folder; it is filled in with "year", never choose a year folder.',
              "", "Folders:", *folder_lines, ""]
     if copy_lines:
         lines += ["Some documents are needed in a second place too. Add a folder to \"copies\" only",
@@ -112,6 +113,9 @@ def system_prompt(folder_lines, copy_lines):
     lines += ["", "Answer with JSON:",
               "- reason: one short sentence why, in the language of the document",
               "- folder: exactly one folder from the list",
+              "- year: the year the document is about: the billing period, tax year, contribution year or",
+              "  statement date (an annual statement for 2025 sent in January 2026 is 2025); for documents",
+              "  without such a period, the year of the document's date; null if the document shows no year",
               "- copies: folders from the copy list the document also belongs in, else []",
               "- confidence: 0 to 1, how sure you are that the folder is right; low if no folder fits well"]
     return "\n".join(lines)
@@ -125,9 +129,10 @@ def schema(paths, copy_paths):
     return {"type": "object",
             "properties": {"reason": {"type": "string"},
                            "folder": {"type": "string", "enum": list(paths)},
+                           "year": {"type": ["integer", "null"]},
                            "copies": copies,
                            "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
-            "required": ["reason", "folder", "copies", "confidence"]}
+            "required": ["reason", "folder", "year", "copies", "confidence"]}
 
 
 def parse(content, paths, copy_paths):
@@ -138,7 +143,7 @@ def parse(content, paths, copy_paths):
         raise LLMError(f"answer is not JSON: {str(content)[:80]!r}") from None
     if not isinstance(data, dict):
         raise LLMError("answer is not a JSON object")
-    missing = [k for k in ("reason", "folder", "copies", "confidence") if k not in data]
+    missing = [k for k in ("reason", "folder", "year", "copies", "confidence") if k not in data]
     if missing:
         raise LLMError(f"answer without {', '.join(missing)}")
     folder, copies, conf, reason = data["folder"], data["copies"], data["confidence"], data["reason"]
@@ -150,5 +155,8 @@ def parse(content, paths, copy_paths):
         raise LLMError(f"confidence not between 0 and 1: {conf!r}")
     if not isinstance(reason, str):
         raise LLMError("reason is not a text")
+    year = data["year"]
+    if year is not None and (isinstance(year, bool) or not isinstance(year, int)):
+        raise LLMError(f"year is not a whole number: {year!r}")
     return Answer(folder, tuple(dict.fromkeys(c for c in copies if c != folder)), float(conf),
-                  " ".join(reason.split()))
+                  " ".join(reason.split()), year)

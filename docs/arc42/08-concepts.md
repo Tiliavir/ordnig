@@ -16,7 +16,7 @@ never searched for. Writers stop (exit 2) when the inbox is missing
 
 | File | Written by | Content |
 | --- | --- | --- |
-| `folders.toml` | owner | folders `sort` may file into: description, year pattern, copy condition; review folder |
+| `folders.toml` | owner | folders `sort` may file into: description, copy condition; review folder |
 | `sort-log.csv` | `sort --apply` | every filed file (with SHA-256), copy and review decision |
 | `run-log.csv` | `run` | every conversion; newest row per file wins |
 | `manifest.sha256` | `run`, first `check` | checksum baseline for `verify` (`sha256sum` format) |
@@ -60,8 +60,9 @@ share looks like that. Every folder in `folders.toml` must exist, too.
   file name and the first `--chars` characters. ordnig estimates the tokens against
   `--num-ctx` and stops instead of letting Ollama cut the prompt.
 - Copies: `copy_when` per folder; the model lists the folders whose condition matches.
-- Year: newest date in the text or file name up to today, or the folder's `year` pattern;
-  copies always the newest date.
+- Year: the model gives the year the document is about (`year`, an integer or `null`); folder
+  and copies use it. Taken only if between 1950 and next year and found in the text or file name
+  (four digits, or the year of a date such as `31.12.25`); otherwise the file goes to review.
 - Sequential, one request per document, `--timeout` each (default 120 s); the model stays
   loaded (`keep_alive`) and is loaded once with a longer timeout before the first file.
 - Reading: PDF text via Ghostscript (first 3 pages), OCR if there is none; images

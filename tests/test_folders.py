@@ -23,16 +23,23 @@ class Tmp(unittest.TestCase):
 
 
 class Text(unittest.TestCase):
-    def test_year_is_newest_date_not_in_future(self):
-        text = "Geboren 1.2.1985, Brief vom 3. November 2026, fällig 01.12.2026, Zeitraum 2025-10-01"
-        self.assertEqual(folders.year_of(text, TODAY), 2026)
-        self.assertIsNone(folders.year_of("Rechnung Nr. 4711, Betrag 1.234,56", TODAY))
-        self.assertEqual(folders.year_of("Stand 31.12.25", TODAY), 2025)
+    def test_years_in_the_document(self):
+        text = "Geboren 1.2.1985, Brief vom 3. November 2026, Jahresabrechnung 2025, Zeitraum 2024-10-01"
+        self.assertEqual(folders.years_in(text, TODAY), {1985, 2026, 2025, 2024})
+        self.assertEqual(folders.years_in("Stand 31.12.25", TODAY), {2025})
+        self.assertEqual(folders.years_in("Rechnung Nr. 4711, Betrag 1.234,56, 2.019,00 €, 2019,50 €", TODAY), set())
 
-    def test_year_pattern_wins(self):
-        rx = re.compile(r"Veranlagungszeitraum\s+(\d{4})")
-        self.assertEqual(folders.year_of("Bescheid vom 03.11.2026 Veranlagungszeitraum 2025", TODAY, rx), 2025)
-        self.assertIsNone(folders.year_of("Bescheid vom 03.11.2026", TODAY, rx))
+    def test_checked_year(self):
+        self.assertEqual(folders.checked_year(2025, "Auszug für die Steuererklärung 2025, 12.01.2026", TODAY), 2025)
+        self.assertEqual(folders.checked_year(2027, "Beitragsrechnung 2027", TODAY), 2027)     # next year's premium
+        self.assertEqual(folders.checked_year(2027, "Prämie gültig ab 01.01.2027", TODAY), 2027)  # a date to come
+        for year, text, msg in ((None, "2025", "no year from the model"),
+                                (2028, "Beitrag 2028", "implausible"),
+                                (1949, "seit 1949", "implausible"),
+                                (2024, "Jahresabrechnung 2025", "year 2024 from the model is not in the document")):
+            with self.subTest(year=year), self.assertRaises(folders.NoYear) as e:
+                folders.checked_year(year, text, TODAY)
+            self.assertIn(msg, str(e.exception))
 
 
 FOLDERS_TOML = """
@@ -48,7 +55,6 @@ path = "Versicherung"
 [[folder]]
 path = "/Steuer/{year}/"
 description = "Steuerbescheide"
-year = 'Veranlagungszeitraum (\\d{4})'
 copy_when = "Jahresrechnungen von Versicherungen, Dividendenabrechnungen"
 """
 
@@ -70,9 +76,8 @@ class Load(Archive):
         self.assertEqual(cfg.review, "_Prüfen")
         self.assertEqual([f.path for f in cfg.all], ["Bank/{year}", "Versicherung", "Steuer/{year}"])
         tax = cfg.all[2]
-        self.assertEqual((tax.copy_when, tax.year.pattern),
-                         ("Jahresrechnungen von Versicherungen, Dividendenabrechnungen", r"Veranlagungszeitraum (\d{4})"))
-        self.assertEqual((cfg.all[1].description, cfg.all[1].year), ("", None))
+        self.assertEqual(tax.copy_when, "Jahresrechnungen von Versicherungen, Dividendenabrechnungen")
+        self.assertEqual((cfg.all[1].description, cfg.all[1].copy_when), ("", ""))
 
     def test_review_folder_default(self):
         self.assertEqual(self.cfg('[[folder]]\npath = "Bank/{year}"\n').review, "_Review")
@@ -93,11 +98,12 @@ class Load(Archive):
                      '[[folder]]\npath = "Bank"\nyear = \'(\\d{4})\'\ncolour = "red"\n'
                      '[[folder]]\npath = "Versicherung"\n[[folder]]\npath = "versicherung"\n'
                      '[[folder]]\npath = 2024\n'
-                     '[[folder]]\npath = "Steuer/{year}"\nyear = \'no group\'\ncopy_when = ""\n'
+                     '[[folder]]\npath = "Steuer/{year}"\ncopy_when = ""\n'
                      '[[folder]]\npath = "{year}/Bank"\n')
         msg = str(e.exception)
-        for part in ("unknown keys: typo", "review:", "folder missing: not/there", "year set, but path contains no {year}",
-                     "unknown keys: colour", "listed twice", "path missing", "needs a group", "copy_when must be a text",
+        for part in ("unknown keys: typo", "review:", "folder missing: not/there",
+                     "folder 2 (Bank): year is no longer read (since 0.13): the model gives the year",
+                     "unknown keys: colour", "listed twice", "path missing", "copy_when must be a text",
                      "{year} only possible as the last folder"):
             self.assertIn(part, msg)
 
@@ -126,23 +132,22 @@ class Place(Archive):
         super().setUp()
         self.cfg = self.cfg(FOLDERS_TOML)
 
-    def test_year_from_the_newest_date_or_the_folders_pattern(self):
-        self.assertEqual(self.cfg.place("Bank/{year}", (), "Datum 03.11.2026", TODAY), ("Bank/2026", []))
-        text = "Steuerbescheid vom 03.11.2026 Veranlagungszeitraum 2025"
-        self.assertEqual(self.cfg.place("Steuer/{year}", (), text, TODAY), ("Steuer/2025", []))
-        self.assertEqual(self.cfg.year("Steuer/{year}", text, TODAY), 2025)
-        self.assertEqual(self.cfg.place("Versicherung", (), "ohne Datum", TODAY), ("Versicherung", []))
+    def test_the_models_year_fills_folder_and_copies(self):
+        text = "Jahresabrechnung 2025 vom 05.01.2026"
+        self.assertEqual(self.cfg.place("Versicherung", ("Steuer/{year}",), 2025, text, TODAY),
+                         ("Versicherung", ["Steuer/2025"]))
+        self.assertEqual(self.cfg.place("Bank/{year}", ("Steuer/{year}",), 2025, text, TODAY),
+                         ("Bank/2025", ["Steuer/2025"]))
 
-    def test_copies_take_the_newest_date_not_the_pattern(self):
-        self.assertEqual(self.cfg.place("Versicherung", ("Steuer/{year}",), "Jahresrechnung vom 05.01.2026", TODAY),
-                         ("Versicherung", ["Steuer/2026"]))
+    def test_no_year_folder_needs_no_year(self):
+        self.assertEqual(self.cfg.place("Versicherung", (), None, "ohne Datum", TODAY), ("Versicherung", []))
 
-    def test_no_year_names_the_folder(self):
-        for folder, copies, msg in (("Bank/{year}", (), "no year found for Bank/{year}"),
-                                    ("Versicherung", ("Steuer/{year}",), "no year found for the copy to Steuer/{year}")):
-            with self.assertRaises(folders.NoYear) as e:
-                self.cfg.place(folder, copies, "ohne Datum", TODAY)
-            self.assertEqual(str(e.exception), msg)
+    def test_no_usable_year_stops_placing(self):
+        for folder, copies in (("Bank/{year}", ()), ("Versicherung", ("Steuer/{year}",))):
+            with self.subTest(folder=folder), self.assertRaises(folders.NoYear):
+                self.cfg.place(folder, copies, None, "ohne Datum", TODAY)
+        with self.assertRaises(folders.NoYear):
+            self.cfg.place("Bank/{year}", (), 2024, "Auszug 2025", TODAY)
 
     def test_listing_for_the_model(self):
         lines, copies = self.cfg.listing()

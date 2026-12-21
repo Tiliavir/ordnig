@@ -4,6 +4,19 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
+## [0.13.0] - 2026-12-21
+
+### Changed
+
+- **Breaking: the model gives the year for `{year}`** – the year the document is about (billing
+  period, tax or contribution year), not the newest date in it: the annual statement for 2025
+  that arrives in January 2026 goes to `…/2025`, and so does its copy into the tax year. ordnig
+  uses the year only if it lies between 1950 and next year and appears in the document;
+  otherwise the file goes to the review folder with the reason. The report shows the year with
+  the model's suggestion; `--eval` compares it with the year folder.
+- **Breaking: `year` in `folders.toml` is no longer read**; a `year` line stops the run (exit 2)
+  with a note to delete it.
+
 ## [0.12.0] - 2026-12-19
 
 ### Changed

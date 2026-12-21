@@ -42,10 +42,10 @@ sequenceDiagram
 flowchart TD
     C["folders.toml; Ollama reachable, model there and loaded\n(else exit 2)"] --> F
     F[each file in the inbox and its subfolders, one after the other] --> RD[read text: PDF, OCR, office, mail, HTML]
-    RD --> M{"model: folder + copies + confidence\n(file name, first 1500 characters)"}
+    RD --> M{"model: folder + year + copies + confidence\n(file name, first 1500 characters)"}
     M -- "error, timeout, folder not listed" --> P[review folder + reason]
     M -- "confidence < 0.7" --> P
-    M -- ok --> Y{"year found for {year}?"}
+    M -- ok --> Y{"{year}: model's year in the document?"}
     Y -- no --> P
     Y -- yes --> D{same content already there?}
     D -- yes --> P
@@ -54,7 +54,7 @@ flowchart TD
 
 - Preview by default (the model's suggestions in the report); `--apply` moves. `--eval` asks
   the model about a sample of filed documents and shows coverage and accuracy per confidence,
-  year accuracy and seconds per document.
+  year accuracy (the model's year against the year folder) and seconds per document.
 - An empty inbox does not load the model.
 - Move across file systems: copy, fsync, compare SHA-256, then delete. Never
   overwrite; a name collision gets `_2`.

@@ -3,25 +3,33 @@ fake_ollama.py – stands in for Ollama in the smoke test (CI has no model).
 
 Speaks the three endpoints sort uses and checks each chat request the way Ollama would rely on it
 (format schema, temperature 0). Answers by keywords in the document:
-  Kreditbank   -> Bank/{year}
-  Jahresbeitrag -> Versicherung, copy to Steuer/{year}
-  otherwise    -> Versicherung, but unsure
+  Kreditbank   -> Bank/{year}, year of the date after "Datum"
+  Jahresbeitrag -> Versicherung, copy to Steuer/{year}, year after "Jahresbeitrag" (the reference year)
+  otherwise    -> Versicherung, but unsure, no year
 Usage: python3 fake_ollama.py PORTFILE   (binds a free port, writes it to PORTFILE)
 """
-import http.server, json, sys
+import http.server, json, re, sys
+
+
+def year_after(word, text):
+    m = re.search(word + r"[^\n]*?(?<!\d)(\d{4})(?!\d)", text)        # "Datum 03.11.2026" -> 2026
+    return int(m.group(1)) if m else None
 
 
 def answer(body):
     assert body["format"]["properties"]["folder"]["enum"], "no folder list"
     assert body["options"]["temperature"] == 0, "temperature"
     assert body["stream"] is False
+    assert "year" in body["format"]["required"], "no year in the schema"
     text = body["messages"][-1]["content"]
     if "Kreditbank" in text:
-        a = {"reason": "Kontoauszug", "folder": "Bank/{year}", "copies": [], "confidence": 0.93}
+        a = {"reason": "Kontoauszug", "folder": "Bank/{year}", "year": year_after("Datum", text),
+             "copies": [], "confidence": 0.93}
     elif "Jahresbeitrag" in text:
-        a = {"reason": "Jahresrechnung", "folder": "Versicherung", "copies": ["Steuer/{year}"], "confidence": 0.88}
+        a = {"reason": "Jahresrechnung", "folder": "Versicherung", "year": year_after("Jahresbeitrag", text),
+             "copies": ["Steuer/{year}"], "confidence": 0.88}
     else:
-        a = {"reason": "unklar", "folder": "Versicherung", "copies": [], "confidence": 0.3}
+        a = {"reason": "unklar", "folder": "Versicherung", "year": None, "copies": [], "confidence": 0.3}
     assert a["folder"] in body["format"]["properties"]["folder"]["enum"]
     return {"message": {"role": "assistant", "content": json.dumps(a)}, "done": True, "done_reason": "stop"}
 

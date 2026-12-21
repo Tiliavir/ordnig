@@ -8,11 +8,11 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
 ## Decision
 
 1. **The owner describes the folders:** `<inbox>/.ordnig/folders.toml` lists every folder
-   `sort` may file into, each with an optional `description`, `year` pattern and `copy_when`
+   `sort` may file into, each with an optional `description` and `copy_when`
    (documents that need a copy there too). Required; the archive is no longer read to learn.
 2. **A language model decides:** for each inbox file the model gets the file name, the first
    `--chars` characters (default 1500) and the folder list, and answers in a fixed JSON schema
-   (Ollama `format`): `reason`, `folder`, `copies`, `confidence`. Temperature 0. No rules, no
+   (Ollama `format`): `reason`, `folder`, `year`, `copies`, `confidence`. Temperature 0. No rules, no
    similarity search, no fallback to either.
 3. **Local and replaceable:** the model runs in Ollama, by default `qwen3:4b` on the CPU next
    to ordnig ([`compose.yaml`](../../../compose.yaml)); URL and model are options, so a
@@ -22,8 +22,11 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
    error, a timeout or a confidence below `--confidence` (default 0.7) sends the file to the
    review folder with the reason and the model's suggestion. Ollama unreachable or the model
    missing stops the run (exit 2) before the first file.
-5. **Year stays deterministic:** `{year}` comes from the newest date in the text or the
-   folder's `year` pattern, as before; copies use the newest date.
+5. **The model gives the reference year:** `{year}` is the year the document is about – the
+   billing period, tax or contribution year, the statement date; without such a period the
+   year of the document's date. The folder and its copies get the same year. ordnig takes it
+   only if it lies between 1950 and next year and appears in the document (four digits or the
+   year of a date); otherwise, or without a year, the file goes to review. No `year` patterns.
 6. **`--eval` asks the model** about a sample of filed documents (default 300) and reports
    accuracy per confidence and seconds per document, so the owner picks the threshold.
 
@@ -44,8 +47,14 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
    ordnig is strict about what it acts on (the opposite of *Postel*): a misfiled letter is
    worse than one to look at. Without Ollama every file would land in review silently; stopping says
    what is wrong.
-5. Dates are found reliably by patterns; a model guessing a year adds an error source and
-   tokens.
+5. Owners file by the year a document is about, not the day it arrived: the annual statement
+   for 2025 comes in January 2026 and belongs to 2025, in its folder and in the tax year. The
+   newest date gives the arrival year, and a pattern per folder neither covers every kind of
+   letter (statements, policies, notices in one folder) nor has a sensible answer when it does
+   not match. Which year a letter is about is a question of meaning, like the copy condition.
+   The model may still invent a year; requiring it to appear in the document catches that, and
+   a wrong but present year is shown in the report. (Previously, until 0.12: newest date or a
+   `year` pattern; copies always the newest date.)
 6. The threshold depends on model, archive and descriptions; only a measurement on the
    owner's own documents tells.
 
@@ -58,3 +67,5 @@ Supersedes [How `sort` decides](ADR-20261116-how-sort-decides.md) and point 1 of
 - A long folder list needs a larger `--num-ctx`; ordnig estimates the size and stops (exit 2)
   instead of letting Ollama cut the prompt.
 - Results depend on the model version: pin model and Ollama, run `--eval` after a change.
+- `--eval` reports how often the model's year matches the year folder a document is filed in;
+  an archive filed by arrival year scores lower without the model being wrong.
