@@ -127,9 +127,11 @@ class Inbox(unittest.TestCase):
         self.assertEqual(self.check().returncode, 0)
         self.assertIn("docs/a.txt", self.manifest())
         self.assertNotIn("brief.txt", self.manifest())
-        old = self.out / "old.sha256"; old.write_text(self.manifest() + "0" * 64 + "  home/Inbox/alt.txt\n")
+        baseline = self.root / "home" / "Inbox" / ".ordnig" / "manifest.sha256"
+        baseline.parent.mkdir(exist_ok=True)
+        baseline.write_text(self.manifest() + "0" * 64 + "  home/Inbox/alt.txt\n")
         (self.root / "home" / "Inbox" / "neu.txt").write_text("n")
-        r = self.check("--verify", str(old))
+        r = self.check("--verify")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # inbox entries of an older manifest are not "missing"
 
     def test_sort_copies_are_intended_duplicates(self):

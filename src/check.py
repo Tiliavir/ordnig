@@ -9,7 +9,7 @@ Python standard library only. Optionally used if installed:
 Usage:
   python3 check.py /path/to/archive            # report + manifest
   python3 check.py /path --out report_2026     # own output folder
-  python3 check.py /path --verify old/manifest.sha256   # bit rot check
+  python3 check.py /path --verify              # bit rot check against <inbox>/.ordnig/manifest.sha256
   python3 check.py /path --no-hash             # fast, without checksums
 
 Output (in the --out folder, default ./archive_report):
@@ -316,7 +316,8 @@ def parse_args():
     ap.add_argument("--out", type=Path, default=Path("archive_report"))
     ap.add_argument("--no-hash", action="store_true", help="no checksums/duplicates (faster)")
     ap.add_argument("--no-integrity", action="store_true", help="no structure check")
-    ap.add_argument("--verify", type=Path, help="check an earlier manifest.sha256 against the files")
+    ap.add_argument("--verify", action="store_true",
+                    help="compare with the checksum baseline in <inbox>/.ordnig/manifest.sha256")
     ap.add_argument("--quiet", action="store_true", help="no table on the console")
     ap.add_argument("--title", default="Check", help="title of the console table")
     ap.add_argument("--inbox", type=Path, default=None, help="inbox folder with .ordnig/ (log of run)")
@@ -337,6 +338,18 @@ def file_issues(name, size, mtime, now, ext):
         issues.append("Temp/backup file")
     if not ext: issues.append("No file extension")
     return issues
+
+def _integrity(p: Path, ext, risk, kind, issues):
+    """Structure check: findings go to issues; a PDF/A declaration sets kind (and makes a PDF ok)."""
+    for iss in check_integrity(p, ext):
+        if iss.startswith("info:PDF/A"):
+            kind = iss[5:]
+            risk = "ok" if risk == "watch" else risk
+        elif iss.startswith("info:"):
+            kind += " · " + iss[5:]
+        else:
+            issues.append(iss)
+    return risk, kind
 
 def analyse(p: Path, root: Path, ctx):
     """One row of files.csv for p; ctx: now, mimes, migrated, integrity."""
@@ -360,14 +373,7 @@ def analyse(p: Path, root: Path, ctx):
     if mime_mismatch(ext, mime):
         issues.append(f"Extension does not match the content ({mime})")
     if ctx["integrity"] and size > 0:
-        for iss in check_integrity(p, ext):
-            if iss.startswith("info:PDF/A"):
-                kind = iss[5:]
-                risk = "ok" if risk == "watch" else risk
-            elif iss.startswith("info:"):
-                kind += " · " + iss[5:]
-            else:
-                issues.append(iss)
+        risk, kind = _integrity(p, ext, risk, kind, issues)
     return {**row, "size": size, "mtime": datetime.fromtimestamp(mt).strftime("%Y-%m-%d"), "mime": mime,
             "risk": risk, "kind": kind, "issues": "; ".join(issues), "_p": p}
 
@@ -563,8 +569,10 @@ def main():
         write_hash_files(args.out, rows, hashes, dup_groups, copy_groups, root)
     vstat = None
     if args.verify:
+        if not ostate.baseline.is_file():
+            sys.exit(f"No {ostate.baseline} yet – run 'check' or 'run' first")
         progress("Comparing with the old manifest …")
-        vstat = compare(rows, hashes, read_manifest(args.verify, root, archive.skipped(root, ostate.inbox)))
+        vstat = compare(rows, hashes, read_manifest(ostate.baseline, root, archive.skipped(root, ostate.inbox)))
     progress_done()
 
     with open(args.out / "files.csv", "w", newline="", encoding="utf-8", errors="surrogateescape") as fh:
@@ -584,7 +592,7 @@ def main():
         L += ["> Note: `file` not found – extension-vs-content check skipped.", ""]
     L += ["## Tree", "", "```text"] + render_tree(root.name or str(root), rows, empty_dirs, case_map, dir_errors) + ["```", ""]
     L += ["## Summary", ""] + formats_section(f) + [""] + findings_section(f, extra, dup_groups, copy_groups, waste, root)
-    L += history_section(f["years"], vstat, args.verify)
+    L += history_section(f["years"], vstat, ostate.baseline)
     (args.out / "report.md").write_text("\n".join(L) + "\n", encoding="utf-8", errors="replace")
 
     if not args.quiet:

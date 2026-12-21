@@ -19,7 +19,7 @@ in one module each, behind a small interface, and is tested there.
 | Block | Responsibility |
 | --- | --- |
 | `src/ordnig` | Entry point: `preview` (default), `run`, `check`, `verify`, `sort`, `version`; passes exit codes on. |
-| `check.py` | Read-only scan: format risk, structure checks, names, duplicates, checksums; `report.md`, `files.csv`, `duplicates.csv`, `manifest.sha256`; with `--verify` the bit-rot comparison. |
+| `check.py` | Read-only scan: format risk, structure checks, names, duplicates, checksums; `report.md`, `files.csv`, `duplicates.csv`, `manifest.sha256`; with `--verify` the bit-rot comparison against the baseline in `<inbox>/.ordnig/manifest.sha256`. |
 | `migrate.py` | Plans and runs conversions (preview unless `--apply`), validates with veraPDF. |
 | `sort.py` | Gets each inbox file's text, asks the model, files them (`file_all`: moves, copies, review); `--eval` on filed documents. |
 | `text.py` | The text of a document behind two calls: `read` (an inbox file, OCR for scans) and `best` (the first of a document's versions with text, no OCR); every failure is `Unreadable`, too little text `NoText`. The readers per format stay inside and are tested through these two calls. |

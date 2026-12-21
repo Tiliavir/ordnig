@@ -112,7 +112,7 @@ case $cmd in
   verify)
     need_dirs
     [[ -f $BASELINE ]] || { echo "No $BASELINE yet – run 'check' or 'run' first" >&2; exit 2; }
-    check verify "Bit rot check" --verify "$BASELINE"
+    check verify "Bit rot check" --verify
     ;;
   sort)
     need_dirs

@@ -320,13 +320,13 @@ def process(job, lang, fix_scans=False, ocr_jobs=1, defer_validation=False):
         try:
             if kind == "office":
                 _odf_copy(src, ext, odf_t, work, profile, place, log)
-            if not pdf_t:
+            if pdf_t:
+                tmp_out, hint = _pdfa(kind, src, ext, work, profile, lang, opts)
+                pdfa, vhint = _declare(tmp_out, defer_validation)
+                place(tmp_out, pdf_t)
+                log("pdfa", pdf_t, "ok" if pdfa != "invalid" else "warning", pdfa, "; ".join(filter(None, [hint, vhint])))
+            else:
                 log("pdfa", None, "skipped", hint=TARGET_TAKEN)
-                return rows
-            tmp_out, hint = _pdfa(kind, src, ext, work, profile, lang, opts)
-            pdfa, vhint = _declare(tmp_out, defer_validation)
-            place(tmp_out, pdf_t)
-            log("pdfa", pdf_t, "ok" if pdfa != "invalid" else "warning", pdfa, "; ".join(filter(None, [hint, vhint])))
         except Exception as e:
             msg = str(e)
             if "encrypt" in msg.lower(): msg = "PDF encrypted – please unlock it by hand"
