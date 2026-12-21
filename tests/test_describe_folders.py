@@ -37,7 +37,8 @@ class FakeOllama:
         return 1.0
 
 
-class Tmp(unittest.TestCase):
+class Tmp:
+    """Mixin: a temporary archive and running the tool against FakeOllama."""
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory(); self.root = Path(self.dir.name)
         (self.root / "Inbox").mkdir()
@@ -63,8 +64,8 @@ class Tmp(unittest.TestCase):
     def run_tool(self, *argv, fake=None):
         fake = fake or FakeOllama()
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(df, "Ollama", lambda *a, **k: fake), \
-             mock.patch.object(df.sort, "check_mounts", lambda root: None), \
+        with mock.patch.object(df, "Ollama", return_value=fake), \
+             mock.patch.object(df.sort, "check_mounts", return_value=None), \
              mock.patch("sys.argv", ["describe_folders.py", str(self.root), *argv]), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
@@ -84,7 +85,7 @@ class Tmp(unittest.TestCase):
         return {e["path"]: e for e in self.draft()["folder"]}
 
 
-class Describe(Tmp):
+class Describe(Tmp, unittest.TestCase):
     def test_draft_lists_targets_like_folders_toml(self):
         self.archive()
         code, fake = self.run_tool()
@@ -177,7 +178,7 @@ class Describe(Tmp):
         self.assertIn("only 50% of qwen3:4b is on the GPU", self.err)
 
 
-class Answers(Tmp):
+class Answers(Tmp, unittest.TestCase):
     def test_task_repeated_gives_line_from_facts(self):
         self.archive()
         echo = {"line": "The task is to write a one-line description in German for a folder"}
@@ -200,7 +201,7 @@ class Answers(Tmp):
             self.assertTrue(df.usable(answer["line"]))
 
 
-class Years(Tmp):
+class Years(Tmp, unittest.TestCase):
     def test_below_a_year_folder_counts_for_the_year_folder(self):
         for y in (2024, 2025):
             self.put(f"documents/Steuer/{y}/bescheid.txt", BANK)
@@ -222,7 +223,7 @@ class Years(Tmp):
         self.assertIn("desc", [c["kind"] for c in fake.calls])
 
 
-class Rerun(Tmp):
+class Rerun(Tmp, unittest.TestCase):
     def test_continues_and_reuses_facts(self):
         self.archive()
         self.run_tool()
@@ -261,7 +262,7 @@ class Rerun(Tmp):
         self.assertFalse((self.state / df.DRAFT).exists())
 
 
-class Failures(Tmp):
+class Failures(Tmp, unittest.TestCase):
     def test_bad_answers_retry_then_error_and_go_on(self):
         self.archive()
         err = llm.LLMError("answer is not JSON")

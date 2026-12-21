@@ -286,8 +286,9 @@ class Move(Tmp):
         self.assertEqual(sort.free_name(self.root / "out", "a.txt", reserved).name, "a_3.txt")
         sort.move_safely(a, dst)
         self.assertEqual(((self.root / "out/a.txt").read_text(), dst.read_text(), a.exists()), ("alt", "neu", False))
+        b = self.put("in/b.txt")
         with self.assertRaises(FileExistsError):
-            sort.move_safely(self.put("in/b.txt"), self.root / "out/a.txt")
+            sort.move_safely(b, self.root / "out/a.txt")
 
     def test_duplicate_detected_by_content(self):
         self.put("out/x.pdf", "same"); src = self.put("in/y.pdf", "same")

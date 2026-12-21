@@ -70,6 +70,26 @@ def years_in(text, today: date):
 def load(path: Path, root: Path):
     """Reads folders.toml strictly: unknown keys, broken patterns, missing folders are errors,
     all listed at once (SystemExit, exit code 2). TOML itself refuses duplicate keys."""
+    raw = _read(path)
+    errors = []
+    unknown = set(raw) - {"review", "folder"}
+    if unknown:
+        errors.append(f"unknown keys: {', '.join(sorted(map(str, unknown)))}")
+    review = _review(raw, errors)
+    folders = raw.get("folder")
+    if not (isinstance(folders, list) and folders):
+        errors.append("[[folder]] tables expected (path = …)")
+        folders = []
+    seen, found = set(), []
+    for i, f in enumerate(folders, 1):
+        entry = _entry(i, f, root, seen, errors)
+        if entry:
+            found.append(Folder(**entry))
+    if errors:
+        raise SystemExit(f"{path}:\n  " + "\n  ".join(errors))
+    return Folders(found, review)
+
+def _read(path: Path):
     for old, since in (("rules.toml", "0.10"), ("folders.yaml", "0.11")):
         if path.with_name(old).exists():
             raise SystemExit(f"{path.with_name(old)} is no longer read (since {since}): describe the folders "
@@ -78,53 +98,47 @@ def load(path: Path, root: Path):
         raise SystemExit(f"{path} missing: describe the archive's folders there "
                          f"(example: docs/folders.example.toml).")
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
-        raise SystemExit(f"{path}: {e}")
-    review, found, errors = REVIEW, [], []
-    unknown = set(raw) - {"review", "folder"}
+        raise SystemExit(f"{path}: {e}") from None
+
+def _review(raw, errors):
+    if "review" not in raw:
+        return REVIEW
+    val = raw["review"]
+    if isinstance(val, str) and val.strip() and "/" not in val and not val.startswith("."):
+        return val.strip()
+    errors.append("review: folder name expected (no / and no leading dot)")
+    return REVIEW
+
+def _entry(i, f, root: Path, seen, errors):
+    """One [[folder]] table -> dict for Folder, or None; problems go to errors."""
+    if not isinstance(f, dict):
+        errors.append(f"folder {i}: [[folder]] table with path, description … expected")
+        return None
+    p = f.get("path")
+    where = f"folder {i}" + (f" ({p})" if isinstance(p, str) else "")
+    errors += [f"{where}: {key} is no longer read (since {REMOVED[key]}): the model gives the "
+               f"year the document is about – delete the line" for key in sorted(set(f) & set(REMOVED))]
+    unknown = set(f) - KEYS - set(REMOVED)
     if unknown:
-        errors.append(f"unknown keys: {', '.join(sorted(map(str, unknown)))}")
-    if "review" in raw:
-        val = raw["review"]
-        if not (isinstance(val, str) and val.strip() and "/" not in val and not val.startswith(".")):
-            errors.append("review: folder name expected (no / and no leading dot)")
+        errors.append(f"{where}: unknown keys: {', '.join(sorted(map(str, unknown)))}")
+    if not (isinstance(p, str) and p.strip("/").strip()):
+        errors.append(f"{where}: path missing (a quoted text)")
+        return None
+    p = p.strip("/").strip()
+    if p.casefold() in seen:
+        errors.append(f"{where}: listed twice")
+    seen.add(p.casefold())
+    errors += _check_target(root, p, where)
+    entry = {"path": p}
+    for key in ("description", "copy_when"):
+        val = f.get(key, "")
+        if not isinstance(val, str) or (key in f and not val.strip()):
+            errors.append(f"{where}: {key} must be a text")
         else:
-            review = val.strip()
-    folders = raw.get("folder")
-    if not (isinstance(folders, list) and folders):
-        errors.append("[[folder]] tables expected (path = …)")
-        folders = []
-    seen = set()
-    for i, f in enumerate(folders, 1):
-        if not isinstance(f, dict):
-            errors.append(f"folder {i}: [[folder]] table with path, description … expected"); continue
-        p = f.get("path")
-        where = f"folder {i}" + (f" ({p})" if isinstance(p, str) else "")
-        for key in sorted(set(f) & set(REMOVED)):
-            errors.append(f"{where}: {key} is no longer read (since {REMOVED[key]}): the model gives the "
-                          f"year the document is about – delete the line")
-        unknown = set(f) - KEYS - set(REMOVED)
-        if unknown:
-            errors.append(f"{where}: unknown keys: {', '.join(sorted(map(str, unknown)))}")
-        if not (isinstance(p, str) and p.strip("/").strip()):
-            errors.append(f"{where}: path missing (a quoted text)"); continue
-        p = p.strip("/").strip()
-        if p.casefold() in seen:
-            errors.append(f"{where}: listed twice")
-        seen.add(p.casefold())
-        errors += _check_target(root, p, where)
-        entry = {"path": p}
-        for key in ("description", "copy_when"):
-            val = f.get(key, "")
-            if not isinstance(val, str) or (key in f and not val.strip()):
-                errors.append(f"{where}: {key} must be a text")
-            else:
-                entry[key] = " ".join(val.split())
-        found.append(Folder(**entry))
-    if errors:
-        raise SystemExit(f"{path}:\n  " + "\n  ".join(errors))
-    return Folders(found, review)
+            entry[key] = " ".join(val.split())
+    return entry
 
 def _check_target(root: Path, target: str, where: str):
     """The folder must exist; with {year} the folder above it (the year is created)."""

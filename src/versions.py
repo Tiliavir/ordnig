@@ -18,8 +18,8 @@ TEXT = {"doc", "docx", "docm", "dot", "dotx", "rtf", "wpd", "wp", "wps", "wri", 
 CALC = {"xls", "xlsx", "xlsm", "xlt", "xltx", "wks", "wk1", "123", "sxc", "sdc", "numbers", "dbf"}
 IMPRESS = {"ppt", "pptx", "pptm", "pps", "ppsx", "pot", "potx", "sxi", "sdd", "key"}
 ODF = {"odt": "odt", "ods": "ods", "odp": "odp", "fodt": "odt", "fods": "ods", "fodp": "odp"}
-ODF_FOR = {**{e: "odt" for e in TEXT - {"txt"}}, **{e: "ods" for e in CALC - {"dbf"}},
-           **{e: "odp" for e in IMPRESS}}
+ODF_FOR = {**dict.fromkeys(TEXT - {"txt"}, "odt"), **dict.fromkeys(CALC - {"dbf"}, "ods"),
+           **dict.fromkeys(IMPRESS, "odp")}
 IMAGES = {"jpg", "jpeg", "png", "tif", "tiff", "bmp", "gif", "webp", "jp2", "pnm"}
 PDFA = "_pdfa"                    # suffix of the PDF/A copy of a PDF
 # Extensions a version of a document may carry; stripped to find the document.

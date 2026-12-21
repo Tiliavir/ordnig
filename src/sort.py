@@ -80,22 +80,23 @@ def decide(path: Path, cfg, model, lang, today, confidence):
 def examples(root: Path, cfg):
     """[(folder path as in folders.toml, [versions of one document, best text first])] for the
     documents already filed in the described folders ({year}: every year folder below)."""
-    out = []
-    for p in cfg.paths:
-        if YEAR in p:
-            base = root / p.split("/" + YEAR)[0]
-            dirs = sorted(d for d in base.iterdir() if d.is_dir() and YEAR_DIR.fullmatch(d.name))
-        else:
-            dirs = [root / p]
-        for d in dirs:
-            groups = defaultdict(list)
-            for n in sorted(os.listdir(d)):
-                if n.startswith(".") or archive.is_temp(n) or not (d / n).is_file() or (d / n).is_symlink():
-                    continue
-                groups[versions.document_of(n)].append(n)
-            for names in groups.values():
-                out.append((p, [d / n for n in sorted(names, key=lambda x: (versions.preference(x), x))]))
-    return out
+    return [(p, doc) for p in cfg.paths for d in _folders_of(root, p) for doc in _documents(d)]
+
+def _folders_of(root: Path, p):
+    """The archive folders of one entry: every year folder below a {year} entry."""
+    if YEAR not in p:
+        return [root / p]
+    base = root / p.split("/" + YEAR)[0]
+    return sorted(d for d in base.iterdir() if d.is_dir() and YEAR_DIR.fullmatch(d.name))
+
+def _documents(d: Path):
+    """[versions of one document, best text first] for the files in d."""
+    groups = defaultdict(list)
+    for n in sorted(os.listdir(d)):
+        f = d / n
+        if not (n.startswith(".") or archive.is_temp(n) or not f.is_file() or f.is_symlink()):
+            groups[versions.document_of(n)].append(n)
+    return [[d / n for n in sorted(names, key=lambda x: (versions.preference(x), x))] for names in groups.values()]
 
 def evaluate(model, root: Path, cfg, sample, lang, today, rng, confidence):
     """Asks the model about filed documents as if they were new and compares with their folder."""
@@ -213,45 +214,55 @@ def file_all(results, root: Path, inbox: Path, review: str, apply: bool):
                 r.update(target=None, copies=[], reason=f"already filed: {dup.relative_to(root)}")
     reserved, counts = set(), Counter()
     for r in results:
-        f = r["file"]
-        r["copied_to"], copies = [], []
-        if r["target"]:
-            dst = free_name(root / r["target"], f.name, reserved)
-            r["to"] = str(dst.relative_to(root))
-            status = "filed"
-            for k in r["copies"]:
-                there = same_file_in(root / k, f)
-                if there:
-                    r["copied_to"].append(f"{there.relative_to(root)} {ALREADY}")
-                    continue
-                cdst = free_name(root / k, f.name, reserved)
-                copies.append(cdst)
-                r["copied_to"].append(str(cdst.relative_to(root)))
-        else:
-            dst = free_name(inbox / review, f.name, reserved)
-            r["to"] = f"{review}/{dst.name}"
-            status = "review"
+        dst, copies = _destinations(r, root, inbox, review, reserved)
+        status = "filed" if r["target"] else "review"
         if apply:
-            try:
-                dst.parent.mkdir(parents=r["target"] is None, exist_ok=True)   # only year folders are new
-                if status == "filed":
-                    r["sha256"] = sha256(f)  # check recognises rule copies by content, also after a rename
-                move_safely(f, dst)
-            except OSError as e:
-                status, r["reason"] = "error", f"{type(e).__name__}: {e}"
-            else:
-                for cdst in copies:          # the original is safe; a missing copy is an error of its own
-                    try:
-                        cdst.parent.mkdir(exist_ok=True)
-                        copy_safely(dst, cdst)
-                    except OSError as e:
-                        r["reason"] += f"copy missing ({cdst.relative_to(root)}): {type(e).__name__}: {e}; "
-                        counts["error"] += 1
+            status = _move(r, status, dst, copies, root, counts)
         r["status"] = status
         counts[status] += 1
         if status == "filed" and copies:
             counts["copied"] += 1
     return counts
+
+def _destinations(r, root: Path, inbox: Path, review: str, reserved):
+    """Free target name and copy names for one result; sets to and copied_to."""
+    f = r["file"]
+    r["copied_to"], copies = [], []
+    if not r["target"]:
+        dst = free_name(inbox / review, f.name, reserved)
+        r["to"] = f"{review}/{dst.name}"
+        return dst, copies
+    dst = free_name(root / r["target"], f.name, reserved)
+    r["to"] = str(dst.relative_to(root))
+    for k in r["copies"]:
+        there = same_file_in(root / k, f)
+        if there:
+            r["copied_to"].append(f"{there.relative_to(root)} {ALREADY}")
+            continue
+        cdst = free_name(root / k, f.name, reserved)
+        copies.append(cdst)
+        r["copied_to"].append(str(cdst.relative_to(root)))
+    return dst, copies
+
+def _move(r, status, dst: Path, copies, root: Path, counts):
+    """Moves the file, then makes the copies; -> status (error if the move failed)."""
+    f = r["file"]
+    try:
+        dst.parent.mkdir(parents=r["target"] is None, exist_ok=True)   # only year folders are new
+        if status == "filed":
+            r["sha256"] = sha256(f)  # check recognises rule copies by content, also after a rename
+        move_safely(f, dst)
+    except OSError as e:
+        r["reason"] = f"{type(e).__name__}: {e}"
+        return "error"
+    for cdst in copies:          # the original is safe; a missing copy is an error of its own
+        try:
+            cdst.parent.mkdir(exist_ok=True)
+            copy_safely(dst, cdst)
+        except OSError as e:
+            r["reason"] += f"copy missing ({cdst.relative_to(root)}): {type(e).__name__}: {e}; "
+            counts["error"] += 1
+    return status
 
 
 # ----------------------------------------------------------------- Flow
@@ -315,6 +326,79 @@ def options():
             ap.error(f"--{name.replace('_', '-')}: at least {low}")
     return args
 
+def eval_command(args, root: Path, cfg, model, about, notes, today, t0):
+    ev = evaluate(model, root, cfg, args.sample, args.lang, today, random.Random(1), args.confidence)
+    if not ev["n"]:
+        sys.exit("No documents with text in the described folders – `ordnig run` first?")
+    n = ev["n"]
+    table = about + [None, ("Checked (sample)", n), ("  without answer", sum(ev["errors"].values())),
+                     ("Seconds per document", f"{ev['seconds']:.1f}")]
+    for t, auto, right in ev["rows"]:
+        mark = " ←" if t == args.confidence else ""
+        table.append((f"Confidence ≥ {t:.2f}: automatic / of these right{mark}",
+                      f"{auto / n:.0%} / {right / auto:.1%}" if auto else "0% / –"))
+    if ev["years"]:
+        ny = len(ev["years"])
+        table += [None, (f"Year right ({ny} in year folders)", f"{sum(ok for ok, _ in ev['years']) / ny:.1%}"),
+                  ("  no year found", sum(1 for _, found in ev["years"] if not found))]
+    sec = ["", "## Most frequent confusions", "", "| right | suggested | count |", "|---|---|---:|"]
+    sec += [f"| {a} | {b} | {c} |" for (a, b), c in ev["confusions"].most_common(20)]
+    if ev["errors"]:
+        sec += ["", "## Without answer", "", "| reason | count |", "|---|---:|"]
+        sec += [f"| {r} | {c} |" for r, c in ev["errors"].most_common()]
+    notes = notes + [f"Documents in the described folders: {ev['documents']} (without text skipped: {ev['no_text']})",
+                     "Copies (copy_when) are not measured: the archive does not say which were intended.",
+                     f"Run time {report.duration(time.monotonic() - t0)}"]
+    write_eval(args.report, root, table, notes, sec)
+    report.console_table("Inbox: evaluation", table, notes + [f"Details: {args.report}" if args.report else ""])
+    return state.OK
+
+def write_sort_csv(path: Path, results, inbox: Path, stamp):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["file", "status", "to", "copies", "source", "reason", "suggestion", "time"])
+        for r in results:
+            w.writerow([shown(r["file"], inbox), r["status"], r["to"], state.COPY_SEP.join(r["copied_to"]),
+                        r["source"], r["reason"], r["suggestion"], stamp])
+
+def sort_command(args, root: Path, ostate, cfg, model, prepare, about, notes, today, t0):
+    inbox, review = ostate.inbox, cfg.review
+    if args.apply:
+        ostate.check_sort_log()                               # before the first move
+    files = inbox_files(inbox, review)
+    if files:                        # no model load for an empty inbox (timer runs)
+        prepare()
+    results = []
+    for i, f in enumerate(files, 1):
+        progress(f"Sorting {i}/{len(files)}: {shown(f, inbox)}")
+        results.append({**decide(f, cfg, model, args.lang, today, args.confidence), "file": f})
+    progress_done()
+    counts = file_all(results, root, inbox, review, args.apply)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    if args.apply:
+        remove_emptied(results, inbox)
+        ostate.append_sort([{"time": stamp, "file": shown(r["file"], inbox), "status": r["status"], "to": r["to"],
+                             "copies": r["copied_to"], "source": r["source"], "reason": r["reason"],
+                             "sha256": r.get("sha256", "")} for r in results])
+    if args.report:
+        write_sort_csv(args.report, results, inbox, stamp)
+    verb = "filed" if args.apply else "would be filed"
+    table = [("In the inbox", len(files)), (f"  {verb}", counts["filed"]),
+             ("    of these also copied", counts["copied"]), (f"  to {review}", counts["review"])] + \
+            ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + about
+    notes = notes + ["" if args.apply else "Preview – nothing moved. To file: ordnig sort --apply",
+                     f"Run time {report.duration(time.monotonic() - t0)}"]
+    write_sort_report(args.report, root, inbox, results, table, notes, args.apply)
+    report.console_table("Inbox" + ("" if args.apply else " (preview)"), table,
+                          notes + [f"Details: {args.report}" if args.report else ""])
+    if counts["error"]:
+        return state.ERROR
+    waiting = len(inbox_files(inbox / review)) if (inbox / review).is_dir() else 0
+    if not args.apply:
+        waiting += counts["review"]
+    return state.REVIEW if waiting else state.OK
+
 def main():
     args = options()
     root = args.root.resolve()
@@ -322,15 +406,12 @@ def main():
         sys.exit(f"Archive missing: {root}")
     check_mounts(root)
     ostate = state.State(root, args.inbox)
-    inbox = ostate.inbox
     missing = [t for t in ("gs", "tesseract", "soffice") if not shutil.which(t)]
     if missing:
         sys.exit(f"Missing tools: {', '.join(missing)}")
     ostate.open()                    # also in preview: one run at a time, format checked
     cfg = folders.load(ostate.folders, root)
-    review = cfg.review
-    today = date.today()
-    t0 = time.monotonic()
+    today, t0 = date.today(), time.monotonic()
     model = llm.Model(args.ollama_url, args.model, cfg, chars=args.chars, timeout=args.timeout,
                       num_ctx=args.num_ctx)
     about = [("Folders (folders.toml)", len(cfg.paths)), ("  with copy_when", len(cfg.copy_paths)),
@@ -347,74 +428,8 @@ def main():
 
     if args.eval:
         prepare()
-        ev = evaluate(model, root, cfg, args.sample, args.lang, today, random.Random(1), args.confidence)
-        if not ev["n"]:
-            sys.exit("No documents with text in the described folders – `ordnig run` first?")
-        n = ev["n"]
-        table = about + [None, ("Checked (sample)", n), ("  without answer", sum(ev["errors"].values())),
-                         ("Seconds per document", f"{ev['seconds']:.1f}")]
-        for t, auto, right in ev["rows"]:
-            mark = " ←" if t == args.confidence else ""
-            table.append((f"Confidence ≥ {t:.2f}: automatic / of these right{mark}",
-                          f"{auto / n:.0%} / {right / auto:.1%}" if auto else "0% / –"))
-        if ev["years"]:
-            ny = len(ev["years"])
-            table += [None, (f"Year right ({ny} in year folders)", f"{sum(ok for ok, _ in ev['years']) / ny:.1%}"),
-                      ("  no year found", sum(1 for _, found in ev["years"] if not found))]
-        sec = ["", "## Most frequent confusions", "", "| right | suggested | count |", "|---|---|---:|"]
-        sec += [f"| {a} | {b} | {c} |" for (a, b), c in ev["confusions"].most_common(20)]
-        if ev["errors"]:
-            sec += ["", "## Without answer", "", "| reason | count |", "|---|---:|"]
-            sec += [f"| {r} | {c} |" for r, c in ev["errors"].most_common()]
-        notes += [f"Documents in the described folders: {ev['documents']} (without text skipped: {ev['no_text']})",
-                  "Copies (copy_when) are not measured: the archive does not say which were intended.",
-                  f"Run time {report.duration(time.monotonic() - t0)}"]
-        write_eval(args.report, root, table, notes, sec)
-        report.console_table("Inbox: evaluation", table, notes + [f"Details: {args.report}" if args.report else ""])
-        return state.OK
-
-    if args.apply:
-        ostate.check_sort_log()                               # before the first move
-    files = inbox_files(inbox, review)
-    if files:                        # no model load for an empty inbox (timer runs)
-        prepare()
-    results = []
-    for i, f in enumerate(files, 1):
-        progress(f"Sorting {i}/{len(files)}: {shown(f, inbox)}")
-        results.append({**decide(f, cfg, model, args.lang, today, args.confidence), "file": f})
-    progress_done()
-    counts = file_all(results, root, inbox, review, args.apply)
-    if args.apply:
-        remove_emptied(results, inbox)
-
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    if args.apply:
-        ostate.append_sort([dict(time=stamp, file=shown(r["file"], inbox), status=r["status"], to=r["to"],
-                             copies=r["copied_to"], source=r["source"], reason=r["reason"],
-                             sha256=r.get("sha256", "")) for r in results])
-    if args.report:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.report.with_suffix(".csv"), "w", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            w.writerow(["file", "status", "to", "copies", "source", "reason", "suggestion", "time"])
-            for r in results:
-                w.writerow([shown(r["file"], inbox), r["status"], r["to"], state.COPY_SEP.join(r["copied_to"]),
-                            r["source"], r["reason"], r["suggestion"], stamp])
-    verb = "filed" if args.apply else "would be filed"
-    table = [("In the inbox", len(files)), (f"  {verb}", counts["filed"]),
-             ("    of these also copied", counts["copied"]), (f"  to {review}", counts["review"])] + \
-            ([("  Errors", counts["error"])] if counts["error"] else []) + [None] + about
-    notes += ["" if args.apply else "Preview – nothing moved. To file: ordnig sort --apply",
-              f"Run time {report.duration(time.monotonic() - t0)}"]
-    write_sort_report(args.report, root, inbox, results, table, notes, args.apply)
-    report.console_table("Inbox" + ("" if args.apply else " (preview)"), table,
-                          notes + [f"Details: {args.report}" if args.report else ""])
-    if counts["error"]:
-        return state.ERROR
-    waiting = len(inbox_files(inbox / review)) if (inbox / review).is_dir() else 0
-    if not args.apply:
-        waiting += counts["review"]
-    return state.REVIEW if waiting else state.OK
+        return eval_command(args, root, cfg, model, about, notes, today, t0)
+    return sort_command(args, root, ostate, cfg, model, prepare, about, notes, today, t0)
 
 ALREADY = "(already there)"
 
@@ -424,19 +439,23 @@ def write_sort_report(path, root, inbox, results, table, notes, applied):
     rel_inbox = str(inbox.relative_to(root)) if inbox.is_relative_to(root) else inbox.name
     tree = {}
     for r in results:
-        if r["status"] == "filed":
-            tree[r["to"]] = f"{'✓' if applied else '→'} from the inbox ({r['source']})" + \
-                (f" ✗ {r['reason']}" if r["reason"] else "")
-            for k in r["copied_to"]:
-                if not k.endswith(ALREADY):
-                    tree[k] = f"{'✓' if applied else '→'} copy of {r['to']}"
-        else:
-            mark = "✗" if r["status"] == "error" else "⊘"
-            key = shown(r["file"], inbox) if r["status"] == "error" else r["to"]
-            tree[f"{rel_inbox}/{key}"] = f"{mark} {r['reason']}" + \
-                (f"; suggestion: {r['suggestion']}" if r["suggestion"] else "")
+        tree.update(_tree_lines(r, applied, inbox, rel_inbox))
     title = "Inbox sorted" if applied else "Inbox (preview)"
     report.write_markdown(path, title, inbox, report.tree(root.name, tree), table, notes)
+
+def _tree_lines(r, applied, inbox: Path, rel_inbox):
+    """{path in the report tree: note} for one result: the filed file and its copies, or the
+    file in the review folder (an error: where it still is)."""
+    if r["status"] != "filed":
+        mark = "✗" if r["status"] == "error" else "⊘"
+        key = shown(r["file"], inbox) if r["status"] == "error" else r["to"]
+        hint = f"; suggestion: {r['suggestion']}" if r["suggestion"] else ""
+        return {f"{rel_inbox}/{key}": f"{mark} {r['reason']}{hint}"}
+    done = "✓" if applied else "→"
+    error = f" ✗ {r['reason']}" if r["reason"] else ""
+    lines = {r["to"]: f"{done} from the inbox ({r['source']}){error}"}
+    lines.update({k: f"{done} copy of {r['to']}" for k in r["copied_to"] if not k.endswith(ALREADY)})
+    return lines
 
 def write_eval(path, root, table, notes, sections):
     if not path:

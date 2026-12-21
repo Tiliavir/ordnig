@@ -4,6 +4,16 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 versions: [Semantic Versioning](https://semver.org/). Releasing is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
+## [0.13.1] - 2026-12-21
+
+### Changed
+
+- The image runs as an unprivileged user (65534) when started without `--user`; with `--user`
+  (or `ORDNIG_USER` in compose) nothing changes.
+- Code cleanup after the first SonarCloud analysis: long functions in `check`, `run`, `sort` and
+  `folders.toml` reading split into small ones, constants for repeated texts, GitHub Actions
+  pinned to commit SHAs, veraPDF fetched with `ADD`. No change in behaviour.
+
 ## [0.13.0] - 2026-12-21
 
 ### Changed

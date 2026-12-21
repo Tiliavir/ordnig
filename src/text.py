@@ -75,24 +75,30 @@ def _extract(p: Path, lang: str, ocr: bool):
         raise Unreadable(f"{type(e).__name__}: {e}") from None
     return re.sub(r"\s+", " ", text).strip()[:MAX_CHARS]
 
+def _read_pdf(p: Path, ext, lang, ocr):
+    text = _pdf(p)
+    return _ocr_pdf(p, lang) if ocr and _words(text) < MIN_WORDS else text
+
+def _read_odf(p: Path, ext, lang, ocr):
+    return _xml(p.read_bytes()) if ext.startswith("f") else _zip(p, ext)     # flat ODF is plain XML
+
+# (extensions, reader(path, ext, lang, ocr)); without OCR (--eval) images and legacy office give no
+# text: ordnig's ODF/PDF copy provides it.
+READERS = (
+    ({"pdf"}, _read_pdf),
+    (IMAGES, lambda p, ext, lang, ocr: _ocr_image(p, lang) if ocr else ""),
+    (ODF_EXT, _read_odf),
+    (OOXML, lambda p, ext, lang, ocr: _zip(p, ext)),
+    ({"eml"}, lambda p, ext, lang, ocr: _eml(p)),
+    (PLAIN, lambda p, ext, lang, ocr: _decode(p.read_bytes()[:200_000])),
+    (HTML_EXT, lambda p, ext, lang, ocr: _strip_tags(_decode(p.read_bytes()[:500_000]))),
+    (LEGACY, lambda p, ext, lang, ocr: _legacy(p) if ocr else ""),
+)
+
 def _raw(p: Path, ext: str, lang: str, ocr: bool):
-    if ext == "pdf":
-        text = _pdf(p)
-        return _ocr_pdf(p, lang) if ocr and _words(text) < MIN_WORDS else text
-    if ext in IMAGES:
-        return _ocr_image(p, lang) if ocr else ""
-    if ext in ODF_EXT:
-        return _xml(p.read_bytes()) if ext.startswith("f") else _zip(p, ext)
-    if ext in OOXML:
-        return _zip(p, ext)
-    if ext == "eml":
-        return _eml(p)
-    if ext in PLAIN:
-        return _decode(p.read_bytes()[:200_000])
-    if ext in HTML_EXT:
-        return _strip_tags(_decode(p.read_bytes()[:500_000]))
-    if ext in LEGACY:
-        return _legacy(p) if ocr else ""      # for --eval, ordnig's ODF/PDF copy provides the text
+    for exts, read in READERS:
+        if ext in exts:
+            return read(p, ext, lang, ocr)
     raise Unreadable(f"format .{ext or '(no extension)'} is not read")
 
 def _words(text):
