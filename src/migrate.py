@@ -131,7 +131,7 @@ def set_conformance(pdf: Path, level: str):
 def verapdf(pdf: Path, flavour: str):
     if not shutil.which("verapdf"):
         return None
-    code, out = run(["verapdf", "--flavour", flavour, str(pdf)], timeout=1800, tail=None)
+    _, out = run(["verapdf", "--flavour", flavour, str(pdf)], timeout=1800, tail=None)
     if 'isCompliant="true"' in out or re.search(r"\bPASS\b", out):
         return True
     return False
@@ -154,7 +154,7 @@ def verapdf_batch(pdfs, flavour):
     """One JVM start for many files. Falls back to single calls if the output cannot be read."""
     if not pdfs:
         return {}, True
-    code, out = run(["verapdf", "--flavour", flavour, *map(str, pdfs)], timeout=3600, tail=None)
+    _, out = run(["verapdf", "--flavour", flavour, *map(str, pdfs)], timeout=3600, tail=None)
     try:
         res = parse_verapdf(out)
         if all(p.name in res for p in pdfs):
@@ -183,14 +183,17 @@ def validate_all(targets, progress_cb=lambda i, n: None):
             ok_b, batch_b = verapdf_batch(failed, "2b") if failed else ({}, True)
             note = "" if batch_u and batch_b else " (single checks: veraPDF batch output not readable)"
             for c, t in copies.items():
-                if ok_u[c]:
-                    st = t.stat(); shutil.copyfile(c, t); os.utime(t, (st.st_atime, st.st_mtime))
-                    results[t] = ("2u", PASSED + note)
-                elif ok_b[c]:
-                    results[t] = ("2b", "2u not met, 2b passed" + note)
-                else:
-                    results[t] = ("invalid", "veraPDF: neither 2u nor 2b" + note)
+                results[t] = _verdict(c, t, ok_u[c], ok_b.get(c), note)
     return results
+
+def _verdict(checked: Path, target: Path, ok_u, ok_b, note):
+    """2u: the checked copy replaces the target (keeping its dates); 2b: the target stays."""
+    if ok_u:
+        st = target.stat(); shutil.copyfile(checked, target); os.utime(target, (st.st_atime, st.st_mtime))
+        return "2u", PASSED + note
+    if ok_b:
+        return "2b", "2u not met, 2b passed" + note
+    return "invalid", "veraPDF: neither 2u nor 2b" + note
 
 def finalize_pdfa(pdf: Path):
     """Declares 2u if veraPDF agrees, else 2b. Returns (pdfa, note)."""
@@ -218,23 +221,9 @@ def plan(root: Path, images: set, done: set, generated: set, info=None, inbox=No
             if str(p) in generated or archive.is_temp(n) or p.is_symlink():
                 continue
             ext = archive.ext_of(n)
-            if ext in ODF_FOR:
-                jobs.append(("office", p, ext))
-            elif ext in ODF:
-                jobs.append(("odf", p, ext))
-            elif ext == "pdf" and not versions.is_pdfa_copy(n):
-                if str(p) not in done:
-                    try:
-                        pages, no_text, pdfa = inspect_pdf(p)
-                    except Exception:
-                        pages, no_text, pdfa = 0, 0, ""      # encrypted/broken: the job reports the error
-                    if pdfa and pages and not no_text:
-                        info["already_pdfa"].append(p); continue
-                    if no_text:
-                        info["scan_pdfs"] += 1
-                jobs.append(("pdf", p, ext))
-            elif ext in images:
-                jobs.append(("image", p, ext))
+            kind = _kind(p, n, ext, images, done, info)
+            if kind:
+                jobs.append((kind, p, ext))
     out = []
     for kind, p, ext in jobs:
         if str(p) in done:
@@ -244,25 +233,84 @@ def plan(root: Path, images: set, done: set, generated: set, info=None, inbox=No
         out.append((kind, p, ext, odf_t, pdf_t))
     return out
 
-def describe(kind, p, ext, odf_t, pdf_t):
-    taken = "(target taken, skipped)"
-    acts = []
-    if kind == "office":
-        acts.append(f"ODF   -> {odf_t.name if odf_t else taken}")
-    label = {"pdf": "PDF/A+OCR", "image": "OCR-PDF/A"}.get(kind, "PDF/A")
-    acts.append(f"{label} -> {pdf_t.name if pdf_t else taken}")
-    return acts
+def _kind(p: Path, n, ext, images, done, info):
+    """Job kind for one file, or None. A PDF that already is PDF/A with text is noted, not planned."""
+    if ext in ODF_FOR:
+        return "office"
+    if ext in ODF:
+        return "odf"
+    if ext == "pdf" and not versions.is_pdfa_copy(n):
+        if str(p) not in done:
+            try:
+                pages, no_text, pdfa = inspect_pdf(p)
+            except Exception:
+                pages, no_text, pdfa = 0, 0, ""      # encrypted/broken: the job reports the error
+            if pdfa and pages and not no_text:
+                info["already_pdfa"].append(p)
+                return None
+            info["scan_pdfs"] += bool(no_text)
+        return "pdf"
+    return "image" if ext in images else None
 
 
 # ----------------------------------------------------------------- Running (worker)
+TARGET_TAKEN = "target taken"
+OUT_PDF = "out.pdf"
+
+def _odf_copy(src: Path, ext, odf_t, work: Path, profile: Path, place, log):
+    if not odf_t:
+        log("odf", None, "skipped", hint=TARGET_TAKEN)
+        return
+    try:
+        res = soffice(src, ODF_FOR[ext], work, profile)
+        place(res, odf_t); log("odf", odf_t, "ok")
+    except Exception as e:
+        log("odf", odf_t, "error", hint=str(e))
+
+def _pdf_via_office(src: Path, odf_kind, work: Path, profile: Path, lang, opts):
+    pdf_source = soffice(src, lo_pdfa_filter(odf_kind), work, profile)
+    tmp_out = work / OUT_PDF
+    _, no_text, _ = inspect_pdf(pdf_source)
+    if no_text:          # e.g. an embedded scan: OCR needed (tagging gets lost)
+        hint = ocr_pdfa(pdf_source, tmp_out, lang, **opts)
+        return tmp_out, "; ".join(filter(None, [hint, f"OCR for {no_text} page(s) without text"]))
+    shutil.move(str(pdf_source), tmp_out)      # LibreOffice PDF/A directly: faster, keeps tagging
+    return tmp_out, ""
+
+def _pdf_via_image(src: Path, work: Path, lang, opts):
+    tmp_in = work / "in.pdf"
+    code, out = run(["img2pdf", "-o", str(tmp_in), str(src)])   # also multi-page TIFFs
+    if code != 0:
+        raise RuntimeError(f"img2pdf: {out[-300:]}")
+    tmp_out = work / OUT_PDF
+    return tmp_out, ocr_pdfa(tmp_in, tmp_out, lang, image_input=True, **opts)
+
+def _pdfa(kind, src: Path, ext, work: Path, profile: Path, lang, opts):
+    """-> (PDF/A file in work, hint), not yet declared 2u."""
+    if kind == "office":
+        return _pdf_via_office(src, ODF_FOR[ext], work, profile, lang, opts)
+    if kind == "odf":
+        return _pdf_via_office(src, ODF[ext], work, profile, lang, opts)
+    if kind == "pdf":
+        tmp_out = work / OUT_PDF
+        return tmp_out, ocr_pdfa(src, tmp_out, lang, **opts)
+    return _pdf_via_image(src, work, lang, opts)
+
+def _declare(pdf: Path, defer_validation):
+    if defer_validation:     # veraPDF later in a batch; until then honestly 2b
+        set_conformance(pdf, "B")
+        return "2b", PENDING
+    return finalize_pdfa(pdf)
+
 def process(job, lang, fix_scans=False, ocr_jobs=1, defer_validation=False):
     kind, src, ext, odf_t, pdf_t = job
     rows = []
     t0 = time.monotonic()
+    opts = {"fix_scans": fix_scans, "ocr_jobs": ocr_jobs}
     def log(action, target, status, pdfa="", hint=""):
-        rows.append(dict(source=str(src), action=action, target=str(target or ""), status=status,
-                         pdfa=pdfa, note=hint, time=time.strftime("%Y-%m-%d %H:%M:%S"),
-                         seconds=f"{time.monotonic() - t0:.1f}"))
+        rows.append({"source": str(src), "action": action, "target": str(target or ""), "status": status,
+                     "pdfa": pdfa, "note": hint, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                     "seconds": f"{time.monotonic() - t0:.1f}"})
     with tempfile.TemporaryDirectory(prefix="mig_") as td:
         work = Path(td); profile = work / "profile"
         mtime = src.stat().st_mtime
@@ -270,56 +318,15 @@ def process(job, lang, fix_scans=False, ocr_jobs=1, defer_validation=False):
             shutil.move(str(tmp), target)
             os.utime(target, (mtime, mtime))          # keep the date of the original
         try:
-            pdf_source = None
             if kind == "office":
-                odf = ODF_FOR[ext]
-                t = odf_t
-                if t:
-                    try:
-                        res = soffice(src, odf, work, profile)
-                        place(res, t); log("odf", t, "ok")
-                    except Exception as e:
-                        log("odf", t, "error", hint=str(e))
-                else:
-                    log("odf", None, "skipped", hint="target taken")
-                kind_odf = odf
-            elif kind == "odf":
-                kind_odf = ODF[ext]
-            if kind in ("office", "odf"):
-                t = pdf_t
-                if not t:
-                    log("pdfa", None, "skipped", hint="target taken"); return rows
-                pdf_source = soffice(src, lo_pdfa_filter(kind_odf), work, profile)
-                tmp_out = work / "out.pdf"
-                _, no_text, _ = inspect_pdf(pdf_source)
-                if no_text:      # e.g. an embedded scan: OCR needed (tagging gets lost)
-                    hint = ocr_pdfa(pdf_source, tmp_out, lang, fix_scans=fix_scans, ocr_jobs=ocr_jobs)
-                    hint = "; ".join(filter(None, [hint, f"OCR for {no_text} page(s) without text"]))
-                else:            # LibreOffice PDF/A directly: faster, keeps tagging
-                    shutil.move(str(pdf_source), tmp_out); hint = ""
-            elif kind == "pdf":
-                t = pdf_t
-                if not t:
-                    log("pdfa", None, "skipped", hint="target taken"); return rows
-                tmp_out = work / "out.pdf"
-                hint = ocr_pdfa(src, tmp_out, lang, fix_scans=fix_scans, ocr_jobs=ocr_jobs)
-            else:  # image
-                t = pdf_t
-                if not t:
-                    log("pdfa", None, "skipped", hint="target taken"); return rows
-                tmp_in = work / "in.pdf"
-                code, out = run(["img2pdf", "-o", str(tmp_in), str(src)])   # also multi-page TIFFs
-                if code != 0:
-                    raise RuntimeError(f"img2pdf: {out[-300:]}")
-                tmp_out = work / "out.pdf"
-                hint = ocr_pdfa(tmp_in, tmp_out, lang, image_input=True, fix_scans=fix_scans, ocr_jobs=ocr_jobs)
-            if defer_validation:     # veraPDF later in a batch; until then honestly 2b
-                set_conformance(tmp_out, "B")
-                pdfa, vhint = "2b", PENDING
-            else:
-                pdfa, vhint = finalize_pdfa(tmp_out)
-            place(tmp_out, t)
-            log("pdfa", t, "ok" if pdfa != "invalid" else "warning", pdfa, "; ".join(filter(None, [hint, vhint])))
+                _odf_copy(src, ext, odf_t, work, profile, place, log)
+            if not pdf_t:
+                log("pdfa", None, "skipped", hint=TARGET_TAKEN)
+                return rows
+            tmp_out, hint = _pdfa(kind, src, ext, work, profile, lang, opts)
+            pdfa, vhint = _declare(tmp_out, defer_validation)
+            place(tmp_out, pdf_t)
+            log("pdfa", pdf_t, "ok" if pdfa != "invalid" else "warning", pdfa, "; ".join(filter(None, [hint, vhint])))
         except Exception as e:
             msg = str(e)
             if "encrypt" in msg.lower(): msg = "PDF encrypted – please unlock it by hand"
@@ -372,7 +379,7 @@ PASSED = "veraPDF passed"
 PENDING = "veraPDF check pending"
 
 
-def main():
+def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path)
     ap.add_argument("--apply", action="store_true", help="really run (otherwise preview)")
@@ -384,129 +391,158 @@ def main():
     ap.add_argument("--inbox", type=Path, default=None,
                     help="inbox folder; it holds .ordnig/ with the log (default <root>/Inbox)")
     ap.add_argument("--report", type=Path, default=None, help="write a Markdown tree report")
-    args = ap.parse_args()
+    return ap.parse_args()
+
+
+def _planned_targets(job):
+    """(preview note, number of targets taken) for one job."""
+    kind, _, _, odf_t, pdf_t = job
+    targets = [pdf_t.name if pdf_t else "⊘ PDF (target taken)"]
+    if kind == "office":
+        targets.insert(0, odf_t.name if odf_t else "⊘ ODF (target taken)")
+    return "→ " + " · ".join(targets), (kind == "office" and odf_t is None) + (pdf_t is None)
+
+def preview(args, ctx):
+    """The plan as report and table; nothing is written to the archive."""
+    root, jobs, info, inbox = ctx["root"], ctx["jobs"], ctx["info"], ctx["inbox"]
+    notes, kinds, blocked = {}, Counter(), 0
+    for j in jobs:
+        kinds[j[0]] += 1
+        notes[ctx["rel"](j[1])], taken = _planned_targets(j)
+        blocked += taken
+    for p in info["already_pdfa"]:
+        notes[ctx["rel"](p)] = "⊘ already PDF/A with text"
+    table = [("Planned", len(jobs))] + [(f"  {KIND_LABEL[k]}", kinds[k]) for k in KIND_LABEL if kinds[k]]
+    table += [None, ("Target taken (skipped)", blocked)] + ctx["already"] + [("Already done", len(ctx["done"]))]
+    found = count_images(root, ctx["images"], ctx["done"], ctx["generated"], inbox)
+    if found:
+        table.append(("Images not planned", sum(found.values())))
+    cmd, hints = suggest(ctx["images"], args.lang, ctx["jobs_given"], found, len(jobs), info["scan_pdfs"], args.fix_scans)
+    inbox_note = (f"Inbox left out: {inbox} (converted after filing)" if inbox.is_dir() else
+                  f"No inbox at {inbox}: run --apply needs it for its state (create it or --inbox)")
+    foot = [ctx["vera_note"], f"Missing tools: {', '.join(ctx['missing'])}" if ctx["missing"] else "", inbox_note]
+    advice = ([f"Suggestion: {cmd}", "            (same docker call, archive without :ro – take a snapshot first)"]
+              if cmd else []) + hints
+    report.write_markdown(args.report, "Conversion plan", root, report.tree(root.name, notes), table,
+                          foot + [f"Suggestion: `{cmd}`" if cmd else ""] + hints)
+    report.console_table("Conversion (preview)", table,
+                         foot + [f"Details: {args.report}" if args.report else ""] + [""] + advice)
+
+
+def convert(args, jobs, ocr_jobs, has_vera, put):
+    """Runs the jobs in parallel; -> {source: [log rows]}."""
+    results = defaultdict(list)
+    with ProcessPoolExecutor(max_workers=args.jobs) as ex:
+        futs = {ex.submit(process, j, args.lang, args.fix_scans, ocr_jobs, has_vera): j for j in jobs}
+        for i, f in enumerate(as_completed(futs), 1):
+            j = futs[f]
+            try:
+                rows = f.result()
+            except Exception as e:
+                rows = [{"source": str(j[1]), "action": "pdfa", "target": "", "status": "error", "pdfa": "",
+                         "note": str(e), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": ""}]
+            for r in rows:
+                put(r); results[r["source"]].append(r)
+            progress(f"Converting {i}/{len(jobs)}: {j[1].name}")
+    return results
+
+def validate_pending(results, put):
+    """veraPDF in batches: one JVM start per 50 files instead of one or two per file."""
+    pending = [r for rows in results.values() for r in rows
+               if r["action"] == "pdfa" and r["note"].endswith(PENDING)]
+    if not pending:
+        return
+    t_v = time.monotonic()
+    verdict = validate_all([Path(r["target"]) for r in pending], lambda i, n: progress(f"veraPDF {i}/{n}"))
+    per_file = (time.monotonic() - t_v) / len(pending)
+    for r in pending:
+        pdfa, vhint = verdict[Path(r["target"])]
+        r["pdfa"] = pdfa
+        r["status"] = "ok" if pdfa != "invalid" else "warning"
+        r["note"] = "; ".join(filter(None, [r["note"].replace(PENDING, "").strip("; "), vhint]))
+        r["seconds"] = f"{float(r['seconds'] or 0) + per_file:.1f}"
+        r["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        put(r)      # the newer row wins
+
+
+def _result_bit(r, c: Counter):
+    """One target of one source for the report tree; counts into c."""
+    name = Path(r["target"]).name if r["target"] else r["action"].upper()
+    level = f" ({r['pdfa']})" if r["pdfa"] else ""
+    if r["status"] == "skipped":
+        c["skip"] += 1
+        return f"⊘ {name}: {r['note']}"
+    if r["status"] != "ok":
+        c["fail"] += 1
+        return f"✗ {name}: {r['note'] or r['status']}{level}"
+    c["odf_ok" if r["action"] == "odf" else f"pdf_{r['pdfa']}"] += 1
+    note = f" – {r['note']}" if r["pdfa"] and r["note"] and "passed" not in r["note"] else ""
+    return f"✓ {name}{level}{note}"
+
+def summary(args, ctx, results, wall, ostate, ocr_jobs):
+    """Report and table of a run; -> exit code."""
+    c = Counter()
+    notes, durations = {}, []
+    for src, rows in results.items():
+        secs = max((float(r["seconds"]) for r in rows if r.get("seconds")), default=0)
+        durations.append((secs, ctx["rel"](src)))
+        notes[ctx["rel"](src)] = " · ".join(_result_bit(r, c) for r in rows) + f" · {secs:.1f} s"
+    for p in ctx["info"]["already_pdfa"]:
+        notes[ctx["rel"](p)] = "⊘ already PDF/A with text"
+    durations.sort(reverse=True)
+    table = [("Files processed", len(results)), ("  ODF created", c["odf_ok"]), ("  PDF/A-2u", c["pdf_2u"]),
+             ("  PDF/A-2b", c["pdf_2b"]), None, ("Errors / invalid", c["fail"]), ("Skipped", c["skip"])] + \
+            ctx["already"] + [("Already done (earlier)", len(ctx["done"])), None, ("Run time", report.duration(wall))]
+    if results:
+        table.append(("  Ø per file (compute time)", f"{sum(d for d, _ in durations) / len(durations):.1f} s"))
+    foot = [ctx["vera_note"], f"Log: {ostate.run_log}",
+            f"{args.jobs} files in parallel × {ocr_jobs} OCR thread(s)" + (" · --fix-scans" if args.fix_scans else "")]
+    slow = []
+    if durations:
+        slow = ["", "### Slowest files", "", "| Seconds | File |", "|---:|---|"] + \
+               [f"| {d:.1f} | `{p}` |" for d, p in durations[:15]]
+    report.write_markdown(args.report, "Conversion", ctx["root"], report.tree(ctx["root"].name, notes), table, foot, slow)
+    report.console_table("Conversion", table, [foot[0], f"Details: {args.report}" if args.report else foot[1]])
+    if args.report and ostate.run_log.exists():
+        shutil.copy2(ostate.run_log, args.report.with_name(args.report.stem + "_log.csv"))
+    return state.ERROR if c["fail"] else state.OK
+
+
+def main():
+    args = parse_args()
     jobs_given = args.jobs
     cpus = os.cpu_count() or 1
     args.jobs = args.jobs or cpus
     ocr_jobs = max(1, cpus // args.jobs)          # no oversubscription: files × OCR threads ≈ CPUs
     root = args.root.resolve()
     ostate = state.State(root, args.inbox)
-    inbox = ostate.inbox
     done, generated = ostate.done_and_generated()
     images = {e.strip().lower().lstrip(".") for e in args.images.split(",") if e.strip()}
     progress("Planning …")
     info = {}
-    jobs = plan(root, images, done, generated, info, inbox)
+    jobs = plan(root, images, done, generated, info, ostate.inbox)
     progress_done()
 
     missing = [t for t in ("soffice", "ocrmypdf", "img2pdf") if not shutil.which(t)]
     has_vera = bool(shutil.which("verapdf"))
-    vera_note = "" if has_vera else "veraPDF missing: PDFs are declared 2b, not 2u."
-    rel = lambda p: str(Path(p).relative_to(root))
-    already = [("Already PDF/A with text (stays)", len(info["already_pdfa"]))] if info["already_pdfa"] else []
-
+    ctx = {"root": root, "jobs": jobs, "info": info, "inbox": ostate.inbox, "done": done, "generated": generated,
+           "images": images, "jobs_given": jobs_given, "missing": missing,
+           "vera_note": "" if has_vera else "veraPDF missing: PDFs are declared 2b, not 2u.",
+           "rel": lambda p: str(Path(p).relative_to(root)),
+           "already": [("Already PDF/A with text (stays)", len(info["already_pdfa"]))] if info["already_pdfa"] else []}
     if not args.apply:
-        notes, kinds, blocked = {}, Counter(), 0
-        for j in jobs:
-            kind, src, ext, odf_t, pdf_t = j
-            kinds[kind] += 1
-            targets = ([odf_t.name if odf_t else "⊘ ODF (target taken)"] if kind == "office" else []) + \
-                      [pdf_t.name if pdf_t else "⊘ PDF (target taken)"]
-            blocked += (kind == "office" and odf_t is None) + (pdf_t is None)
-            notes[rel(src)] = "→ " + " · ".join(targets)
-        for p in info["already_pdfa"]:
-            notes[rel(p)] = "⊘ already PDF/A with text"
-        table = [(f"  {KIND_LABEL[k]}", kinds[k]) for k in KIND_LABEL if kinds[k]]
-        table = [("Planned", len(jobs))] + table + [None, ("Target taken (skipped)", blocked)] + already + \
-                [("Already done", len(done))]
-        found = count_images(root, images, done, generated, inbox)
-        if found:
-            table.append(("Images not planned", sum(found.values())))
-        cmd, hints = suggest(images, args.lang, jobs_given, found, len(jobs), info["scan_pdfs"], args.fix_scans)
-        foot = [vera_note, f"Missing tools: {', '.join(missing)}" if missing else "",
-                f"Inbox left out: {inbox} (converted after filing)" if inbox.is_dir() else f"No inbox at {inbox}: run --apply needs it for its state (create it or --inbox)"]
-        advice = ([f"Suggestion: {cmd}", "            (same docker call, archive without :ro – take a snapshot first)"]
-                  if cmd else []) + hints
-        report.write_markdown(args.report, "Conversion plan", root, report.tree(root.name, notes), table,
-                              foot + [f"Suggestion: `{cmd}`" if cmd else ""] + hints)
-        report.console_table("Conversion (preview)", table,
-                      foot + [f"Details: {args.report}" if args.report else ""] + [""] + advice)
-        return
+        preview(args, ctx)
+        return None
     if missing:
         sys.exit(f"Missing tools: {', '.join(missing)}")
 
     t_start = time.monotonic()
     ostate.open()
-    results = defaultdict(list)
     with ostate.run_log_writer() as put:
-        with ProcessPoolExecutor(max_workers=args.jobs) as ex:
-            futs = {ex.submit(process, j, args.lang, args.fix_scans, ocr_jobs, has_vera): j for j in jobs}
-            for i, f in enumerate(as_completed(futs), 1):
-                j = futs[f]
-                try:
-                    rows = f.result()
-                except Exception as e:
-                    rows = [dict(source=str(j[1]), action="pdfa", target="", status="error", pdfa="", note=str(e),
-                                 time=time.strftime("%Y-%m-%d %H:%M:%S"), seconds="")]
-                for r in rows:
-                    put(r); results[r["source"]].append(r)
-                progress(f"Converting {i}/{len(jobs)}: {j[1].name}")
-
-        # veraPDF in batches: one JVM start per 50 files instead of one or two per file
-        pending = [r for rows in results.values() for r in rows
-                   if r["action"] == "pdfa" and r["note"].endswith(PENDING)]
-        if pending:
-            t_v = time.monotonic()
-            verdict = validate_all([Path(r["target"]) for r in pending],
-                                   lambda i, n: progress(f"veraPDF {i}/{n}"))
-            per_file = (time.monotonic() - t_v) / len(pending)
-            for r in pending:
-                pdfa, vhint = verdict[Path(r["target"])]
-                r["pdfa"] = pdfa
-                r["status"] = "ok" if pdfa != "invalid" else "warning"
-                r["note"] = "; ".join(filter(None, [r["note"].replace(PENDING, "").strip("; "), vhint]))
-                r["seconds"] = f"{float(r['seconds'] or 0) + per_file:.1f}"
-                r["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                put(r)      # the newer row wins
+        results = convert(args, jobs, ocr_jobs, has_vera, put)
+        validate_pending(results, put)
     progress_done()
-    wall = time.monotonic() - t_start
-
-    c = Counter()
-    notes, durations = {}, []
-    for src, rows in results.items():
-        bits = []
-        secs = max((float(r["seconds"]) for r in rows if r.get("seconds")), default=0)
-        durations.append((secs, rel(src)))
-        for r in rows:
-            name = Path(r["target"]).name if r["target"] else r["action"].upper()
-            if r["status"] == "ok":
-                bits.append(f"✓ {name}" + (f" ({r['pdfa']})" if r["pdfa"] else ""))
-                c["odf_ok" if r["action"] == "odf" else f"pdf_{r['pdfa']}"] += 1
-            elif r["status"] == "skipped":
-                bits.append(f"⊘ {name}: {r['note']}"); c["skip"] += 1
-            else:
-                bits.append(f"✗ {name}: {r['note'] or r['status']}" + (f" ({r['pdfa']})" if r["pdfa"] else ""))
-                c["fail"] += 1
-            if r["status"] == "ok" and r["pdfa"] and r["note"] and "passed" not in r["note"]:
-                bits[-1] += f" – {r['note']}"
-        notes[rel(src)] = " · ".join(bits) + f" · {secs:.1f} s"
-    for p in info["already_pdfa"]:
-        notes[rel(p)] = "⊘ already PDF/A with text"
-    durations.sort(reverse=True)
-    table = [("Files processed", len(results)), ("  ODF created", c["odf_ok"]), ("  PDF/A-2u", c["pdf_2u"]),
-             ("  PDF/A-2b", c["pdf_2b"]), None, ("Errors / invalid", c["fail"]), ("Skipped", c["skip"])] + \
-            already + [("Already done (earlier)", len(done)), None, ("Run time", report.duration(wall))]
-    if results:
-        table.append(("  Ø per file (compute time)", f"{sum(d for d, _ in durations) / len(durations):.1f} s"))
-    foot = [vera_note, f"Log: {ostate.run_log}",
-            f"{args.jobs} files in parallel × {ocr_jobs} OCR thread(s)" + (" · --fix-scans" if args.fix_scans else "")]
-    slow = ["", "### Slowest files", "", "| Seconds | File |", "|---:|---|"] + \
-           [f"| {d:.1f} | `{p}` |" for d, p in durations[:15]] if durations else []
-    report.write_markdown(args.report, "Conversion", root, report.tree(root.name, notes), table, foot, slow)
-    report.console_table("Conversion", table, [foot[0], f"Details: {args.report}" if args.report else foot[1]])
-    if args.report and ostate.run_log.exists():
-        shutil.copy2(ostate.run_log, args.report.with_name(args.report.stem + "_log.csv"))
-    return state.ERROR if c["fail"] else state.OK
+    return summary(args, ctx, results, time.monotonic() - t_start, ostate, ocr_jobs)
 
 if __name__ == "__main__":
     state.run(main)
